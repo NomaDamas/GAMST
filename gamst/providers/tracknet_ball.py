@@ -133,6 +133,14 @@ def locate(heatmap, threshold=.5):
     return int(x + w / 2), int(y + h / 2), float(np.asarray(heatmap)[y:y + h, x:x + w].max())
 
 
+def resize_on_device(bgr, device):
+    """uint8 BGR (H, W, 3) -> uint8 RGB (3, 288, 512) on ``device``: torch's antialiased bicubic, PIL's resize there."""
+    import torch
+    image = torch.from_numpy(bgr).to(device).permute(2, 0, 1).flip(0)[None].float()
+    image = torch.nn.functional.interpolate(image, size=(HEIGHT, WIDTH), mode='bicubic', antialias=True, align_corners=False)
+    return image.round_().clamp_(0, 255)[0].to(torch.uint8)
+
+
 def check_config(config):
     known = {'path', 'sha256', 'device', 'precision', 'engine', 'ensemble', 'threshold', 'median_frames', 'median_every_ms'}
     if set(config) - known or not {'path', 'sha256'} <= set(config):
@@ -244,6 +252,11 @@ class TrackNetBall:
             torch.float16 if self.half else torch.float32)
         return stacked / 255.
 
+    def _wants_sample(self, ms):
+        """Whether this frame is a background sample (or there is no background yet)."""
+        return self._median is None or (len(self._samples) < self.median_frames and (
+            self._last_sample_ms is None or ms - self._last_sample_ms >= self.median_every_ms))
+
     def _background(self, ms, image):
         import numpy as np
         if self._last_sample_ms is None or ms - self._last_sample_ms >= self.median_every_ms:
@@ -286,16 +299,21 @@ class TrackNetBall:
         if self._size is not None and self._size != data.shape[:2]:
             raise ValueError('the image size changed: reset before another stream')
         self._size = data.shape[:2]
-        rgb = np.asarray(Image.fromarray(data[:, :, ::-1]).resize((WIDTH, HEIGHT)))
         ms = frame.timestamp_ms
+        if self._on_gpu:
+            # The frame goes up once as uint8 and is resized there: PIL's bicubic resize of a 1080p frame took 38.8 ms
+            # of 56 on a T4 VM's CPU; torch's antialiased bicubic matches it to 0.12 grey levels on average (max 4).
+            device_rgb = resize_on_device(data, self.device)
+            rgb = device_rgb.permute(1, 2, 0).cpu().numpy() if self._wants_sample(ms) else None
+            self._device_frames.append(device_rgb)
+        else:
+            rgb = np.asarray(Image.fromarray(data[:, :, ::-1]).resize((WIDTH, HEIGHT)))
         self._frames.append((ms, rgb))
         sampled = self._median
-        median = self._background(ms, rgb)
-        if self._on_gpu:
+        median = self._background(ms, rgb) if rgb is not None else self._median
+        if self._on_gpu and (median is not sampled or self._device_median is None):
             import torch
-            self._device_frames.append(torch.from_numpy(rgb).to(self.device).permute(2, 0, 1))
-            if median is not sampled or self._device_median is None:
-                self._device_median = torch.from_numpy(median).to(self.device).permute(2, 0, 1)
+            self._device_median = torch.from_numpy(median).to(self.device).permute(2, 0, 1)
         build = self._stacked_device if self._on_gpu else (lambda: self._stacked(median))
         if self.ensemble == 'causal':
             heatmaps = self._infer(build())       # (seq_len, H, W): one per frame of the window

@@ -516,6 +516,23 @@ class TrackNetStreamTest(unittest.TestCase):
             ball._device_median = torch.from_numpy(median).permute(2, 0, 1)
             np.testing.assert_allclose(ball._stacked_device().numpy(), ball._stacked(median), atol=1e-6, err_msg=mode)
 
+    def test_the_gpu_resize_matches_pil(self):
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest('torch')
+        from PIL import Image
+        from gamst.providers.tracknet_ball import resize_on_device
+        rng = np.random.default_rng(0)
+        y, x = np.mgrid[0:540, 0:960]
+        bgr = np.clip(np.stack([np.sin(x / 37.) * 100 + 128, np.cos(y / 23.) * 100 + 128, (x + y) % 256], -1)
+                      + rng.normal(0, 8, (540, 960, 3)), 0, 255).astype(np.uint8)
+        pil = np.asarray(Image.fromarray(bgr[:, :, ::-1]).resize((512, 288))).astype(np.int16)
+        ours = resize_on_device(bgr, 'cpu').permute(1, 2, 0).numpy().astype(np.int16)
+        difference = np.abs(ours - pil)
+        self.assertLess(difference.mean(), .5)                  # grey levels of 0..255
+        self.assertLess((difference > 3).mean(), .005)          # a few edge pixels may differ more
+
     def test_ensemble_weights_are_the_authors(self):
         from gamst.providers.tracknet_ball import ensemble_weight, input_channels
         self.assertEqual([round(v * 20, 6) for v in ensemble_weight(8)], [1., 2., 3., 4., 4., 3., 2., 1.])
