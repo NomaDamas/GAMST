@@ -8,6 +8,165 @@ search mode (`gwan_search.json`), 맨까송 the punch rule (`man_best.json`). Ev
 `GAMST_SPILL_FLOOR_GB=5`; free disk was checked before and after each (9.5-11 GB). Every number below is measured; one
 run per row unless said otherwise.
 
+## 해석 (사장님과 함께, 2026-11-30)
+
+**병목 한 줄:** 사람 수에 비례하는 두 모델입니다. 포즈(RTMW-l, GPU)가 사람당 약 13 ms, 얼굴·몸 비교(SCRFD + LVFace +
+PersonViT, CPU) 대기가 사람당 약 8-15 ms(사람이 많을수록 한 사람당 더 비쌈)입니다. 관제탑에서 포즈가 프레임당
+**34.5 ms로 단계 합의 53 %**, 얼굴·몸 비교 대기가 **23.4 ms로 36 %**이고, 포즈 하나만으로 30 fps 예산(33 ms)을 넘습니다
+(얼굴·몸을 끄고도 36 ms, RTF 1.08). 나머지(디코딩, 연결 판단, 규칙·예시, 저장)는 모두 합쳐 프레임당 5-8 ms입니다.
+
+### 1. 실시간이 시간이 지나며 나빠진 것이 아닙니다. 일이 무거워졌습니다.
+
+- 샷건 클립: 한 사람, 포즈만, 프레임당 14 ms(60 fps 클립, 예산 16.7 ms), RTF 0.93. 따라갑니다.
+- 관제탑·맨까송: 화면에 평균 2.2명(관제탑) / 2.3명(맨까송), 최대 4명. 포즈는 사람마다 한 번씩 돌고, 사람마다 얼굴과
+  몸 비교가 따로 돌며, 장면이 바뀔 때마다(관제탑 11번) 다시 확인합니다.
+- 그래서 이 Mac은 **post(파일을 끝까지 순서대로)조차 영상보다 느립니다**: 오늘 관제탑 RTF 1.30, 맨까송 1.41-1.56(같은
+  설정, 부하 차이); 11-28에는 1.25 / 1.78. RTF 1.30은 "1초 영상을 1.3초에 처리"라는 뜻입니다.
+- 이 계측 실행들은 post 대조군과 같은 결과를 냈습니다(관제탑 0.860, 맨까송 0.600; 얼굴·몸 점수 개수까지 같음). 시간을
+  재는 장치가 결과를 바꾸지 않았습니다.
+
+### 2. 못 따라가면 왜 L1/L2 경계가 생기고, 왜 "누구인지"를 잃는가
+
+- 실시간에서는 화면이 계속 옵니다. 처리가 영상보다 느리면 밀린 프레임이 쌓이고, 라이브 레인(L1)은 밀린 것을 건너뛰고
+  최신 프레임으로 점프합니다. 건너뛴 구간은 L2 작업자가 나중에 따로 처리합니다. 그 점프 지점이 L1/L2 경계입니다. 느릴수록
+  경계가 자주 생깁니다(맨까송 67초에 20-35번, 1.5-3초마다).
+- 경계마다 L2는 **새 추적기, 새 "누구인지" 상태**로 시작합니다(직전 384 ms만 미리 봅니다).
+- "누구인지"는 시간에 걸쳐 쌓이는 증거입니다. 얼굴은 0.2-1초 간격으로만 보고, 얼굴이 감스트라고 확인되면 post는 그 트랙의
+  시작까지 거슬러 올라가 앞의 동작도 감스트로 칩니다(예: 7.64초의 얼굴이 5.07초부터의 펀치를 감스트로). 실시간에서 그 사이
+  (6.74초)에 경계가 있으면, 앞 구간은 다른 레인이라 거슬러 올라갈 수 없습니다. 그래서 놓친 감스트 펀치는 **모두 경계에서
+  2.5초 안**이었습니다.
+
+### 3. 다른 앱의 부하
+
+- 얼굴·몸 모델은 CPU에서 각각 4-5코어를 씁니다(이 Mac은 10코어). 다른 앱이 CPU를 쓰면 그대로 느려집니다.
+- 이전 측정(11-27): 부하 평균 13-20일 때 라이브 포즈 프레임이 약 1,170개에서 약 720개(1,628개 중)로 줄었습니다.
+- 오늘: 같은 설정의 맨까송 post가 부하 7.9에서 95초, 부하 10.2에서 105초(+10 %). 실행마다 1분 부하 평균은 3.8-14.2였고
+  (GAMST 자신의 스레드도 포함), 실행 시작 때 CPU 상위는 Ghostty, WindowServer, Aside, Chrome, claude였습니다. 조용한 Mac에서
+  다시 잴 스크립트를 준비해 두었습니다(아래 Details의 `prof_all.sh quiet both`).
+
+### 4. 숫자 정정
+
+- **관제탑 실시간 0.61 → 0.408**: 채점 오류였습니다. #383의 채점기는 기록 파일의 모든 사건(저장소가 버린 L2 예열, 중복)을
+  셌습니다. 저장소가 실제로 남긴 사건으로 세면 0.408입니다.
+- **관제탑 post 0.89 → 0.86**: 설정 변경입니다. 0.889는 identity-recall 이전의 연결 설정이고, 지금 설정의 post는 0.860입니다.
+- **맨까송의 흔들림**: 감스트 펀치가 16개뿐이라 한 개가 F1 약 0.06입니다. 0.26 / 0.27 / 0.37 / 0.54 / 0.60은 맞은 개수
+  3 / 3 / 5 / 7 / 9개로, 이웃한 숫자끼리는 1-2개 차이입니다(예: 0.538 대 post 0.600은 7개 대 9개).
+
+### 5. 병목 표 (post, 프레임당 ms: 평균 / p95)
+
+| 단계 | 어디서 | 관제탑 720p | 맨까송 360p |
+|---|---|---|---|
+| 디코딩 | CPU | 2.3 / 10.6 | 1.1 / 6.8 |
+| 사람 찾기 (YOLOX-m, 500 ms마다; 사람이 없으면 매 프레임) | GPU | 2.6 / 7.4 | 4.1 / 28.0 |
+| 포즈 (RTMW-l, 사람마다) | GPU | **28.3 / 43.9** | **30.4 / 51.9** |
+| 포즈 앞뒤 처리 + 전달 + 추적 | CPU | 3.6 / - | 3.5 / - |
+| 얼굴·몸 비교 대기 (SCRFD + LVFace ‖ PersonViT) | CPU | **23.4 / 210.8** | **32.3 / 269.9** |
+| 연결 판단 (누구인지) | CPU | 0.8 / 6.4 | 0.5 / 2.4 |
+| 규칙·예시 + 채널 + 반복 | CPU | 2.7 / - | 1.2 / - |
+| 저장 (Store) | CPU | 1.9 / 3.3 | 1.8 / 2.9 |
+| **단계 합** | | **65.6** | **74.9** |
+| **실제 프레임당 (벽시계)** | | **43.4** (RTF 1.30) | **52.2** (RTF 1.56) |
+| 그중 기다림 (호스트가 모델 답을 기다린 시간) | | 32.1 (74 %) | 45.0 (86 %) |
+| 예산 (30 fps) | | 33.3 | 33.4 |
+
+- 단계 합이 벽시계보다 큰 것은 포즈(GPU)가 다음 8프레임을 처리하는 동안 얼굴·몸 비교(CPU)가 앞 8프레임을 처리해서
+  겹치기 때문입니다.
+- 얼굴·몸 비교 한 번의 비용(관제탑, 모델 하나 호출당 평균): SCRFD 얼굴 찾기 137 ms, LVFace 얼굴 비교 76 ms, PersonViT
+  몸 비교 122 ms. 모두 CPU(호출당 4-5코어)입니다. 포즈 모델 호출은 CPU 시간이 벽시계의 6 %뿐이라 거의 전부 GPU입니다.
+  ANE(뉴럴 엔진)는 아무 모델도 쓰지 않습니다.
+
+**사람 수별 프레임당 ms (관제탑, 포즈 / 얼굴·몸 대기 / 단계 합):**
+
+| 화면의 사람 | 프레임 수 | 포즈 | 얼굴·몸 대기 | 단계 합 |
+|---|---|---|---|---|
+| 1명 | 1,275 | 15.6 | 8.4 | 30.9 |
+| 2명 | 10,980 | 30.3 | 20.3 | 59.5 |
+| 3명 | 2,805 | 45.6 | 34.8 | 91.2 |
+| 4명 | 610 | 59.7 | 58.6 | 130.4 |
+
+맨까송도 같습니다(포즈 17.1 / 30.9 / 44.5 / 60.8, 대기 16.4 / 27.9 / 40.0 / 59.4). 한 명이면 예산 안, 두 명부터 넘습니다.
+
+**끄고 잰 속도 (정확도 선택지가 아니라 각 부분의 비용입니다):**
+
+| | 관제탑 RTF (ms/프레임) | 맨까송 RTF (ms/프레임) |
+|---|---|---|
+| 전부 (대조군 설정) | 1.30 (43.4), 부하 10.0 | 1.56 (52.2), 부하 10.2 / 1.41 (47.2), 부하 7.9 |
+| 몸 비교(PersonViT) 끔 | 1.16 (38.8), 부하 4.4 | 1.26 (42.0), 부하 7.5 |
+| 얼굴·몸 비교 모두 끔 (포즈 + 규칙만) | 1.08 (36.0), 부하 3.8 | 1.15 (38.5), 부하 14.2 |
+
+실행마다 부하가 달라서(3.8-14.2) 차이에는 모델 비용과 부하가 섞여 있습니다. 조용한 Mac에서 다시 재면 분리됩니다.
+
+### 6. 구조 제안 (쉽게)
+
+- **끊기지 않는 확정 줄 하나:** post와 똑같이 모든 프레임을 순서대로, 얼굴 점수를 기다리며 처리합니다. 점프도 경계도 없으니
+  최종 숫자는 post와 같습니다(관제탑 0.860).
+- **같은 모델로 만든 미리보기:** 확정 줄이 밀려 있는 동안 최신 프레임으로 건너뛰며 바로 보여주는 숫자입니다. 이 숫자는
+  **잠정**입니다. 확정 줄이 그 구간에 도착하면 맞은 것은 확정(✓), 틀린 것은 취소("-1 취소"), 놓친 것은 추가("+1 추가")합니다.
+  저장소의 `event.revision`과 HUD 표시는 이미 있습니다.
+- **대가:** 이 Mac에서는 확정 줄이 영상보다 느립니다(RTF 1.30-1.56). 그래서 **스트림이 길수록 확정이 점점 더 늦어집니다**:
+  관제탑 속도로 1시간 방송이면 끝에 약 18분, 맨까송 속도면 약 34분 늦게 확정됩니다(0.30 x 60분, 0.56 x 60분; 계산). 미리보기도
+  같은 GPU를 쓰므로 확정 줄은 그보다 더 느려질 것입니다(예상, 측정 안 함). 파일은 밀린 프레임을 위치만 기억하면 되지만, 카메라는
+  밀린 프레임을 저장해야 합니다: PNG로 GB당 약 1.3분(실제 카메라에 가까운 잡음을 넣으면 0.4분; 아래 "3. Backlog storage")이라 18분 밀리면
+  약 14-45 GB이고, 이 Mac의 빈 공간은 7-10 GB입니다.
+- 결정 41("라이브 숫자는 확정, 취소 없음")을 바꾸는 일이라 사장님 결정이 필요합니다.
+
+### 7. 병목을 없애려면 (측정된 비중 순서, 정확도 우선: 더 약한 모델로 바꾸지 않음)
+
+1. **포즈 RTMW-l (단계 합의 51-53 %, 사람당 약 13 ms, GPU 71-84 % 사용 중).** 한 번에 여러 사람을 묶어도 사람당 비용은
+   그대로입니다(호출당 평균 7.6명 분량에 99 ms). 같은 모델을 더 빠르게 하려면: (a) 더 큰 GPU(GPU 코어가 더 많은 Apple
+   칩이나 NVIDIA), (b) 같은 가중치를 ANE(뉴럴 엔진)에서 돌려 보기(지금 비어 있음). (b)는 관절 좌표가 같은지와 F1이 같은지 먼저
+   재야 합니다. 포즈 작업자를 하나 더 두는 것은 GPU가 이미 71-84 % 바빠서 효과가 적을 것입니다(측정 안 함).
+2. **얼굴·몸 비교 (단계 합의 36-43 %, 모두 CPU).** 같은 모델(SCRFD, LVFace, PersonViT)을 CPU 대신 CoreML(비어 있는 ANE, 또는
+   GPU)에서 돌리면 CPU 4-5코어씩이 풀립니다. 결과 임베딩이 같은지와 F1이 같은지 먼저 재야 합니다(FP16에서 값이 조금 바뀔 수
+   있음). 또 얼굴과 몸 모델이 같은 CPU 코어를 동시에 쓰며 서로 느리게 합니다(SCRFD 호출이 몸 비교를 끈 실행에서 89 ms, 켠
+   실행에서 관제탑 137 ms / 맨까송 154 ms; 부하도 달랐음): 스레드 수 조정은 정확도와 무관합니다. 참고: SCRFD는 448 px
+   이하의 머리 영역을 640 x 640 캔버스에 넣어 돌립니다. 입력 크기를 바꾸면 검출이 달라지므로 재기 전에는 바꾸지 않습니다.
+3. **다른 앱의 부하.** 같은 설정에서 10 % 차이(부하 7.9 vs 10.2). 조용한 Mac에서 다시 잴 수 있습니다.
+4. 나머지(디코딩, 연결 판단, 규칙·예시, 저장: 프레임당 5-8 ms 합)는 병목이 아닙니다.
+
+포즈와 얼굴·몸을 모두 해결해도 실시간 = post는 6절의 구조가 있어야 보장됩니다. 속도는 경계의 수를 줄일 뿐입니다.
+
+### Details (English)
+
+- **Method.** A `sitecustomize` hook (`scripts/stage_timing/hook/`, on `PYTHONPATH` only for these runs; GAMST's code
+  unchanged) wraps, in the host and in each model worker: the video decode, `RemoteRTMW.infer_batch`, the RTMW worker's
+  `infer_batch`, its YOLOX call and ONNX session runs, `SCRFD.detect`, `LVFaceEmbedder.embed`, `ReIDEmbedder.embed`,
+  `PersonBinding.process` (minus its `_wait_scores`, which is reported as the identity wait), the exemplar / channel /
+  repetition modules, `Gamst.push_signal` (the Store), and the event loop's `select()` (time blocked = waiting). Each
+  record has wall ms and the process's CPU ms (all threads) over the same call. A batched pose call is shared by its
+  frames: the RTMW session by crops, the detector and the rest evenly.
+- **Runs** (post, Main's configuration as the control, through `guard.sh` with `GAMST_SPILL_FLOOR_GB=5`; free disk 9.2
+  GB before the first, 7.0 GB at the lowest, 8.9 GB after the last; the dip was swap (6.2 GB used), not these runs'
+  75 MB): `load_man_full`, `bn_man_full` (an earlier copy of the same), `load_man_faceonly`, `load_man_nobind`,
+  `load_gwan_full`, `load_gwan_faceonly`, `load_gwan_nobind`. Instrumented post gave the control's events: 관제탑 0.860
+  (37 / 47 / 39), 맨까송 0.600 (9 / 14 / 16), 관제탑 binding 1,219 face and 1,411 body embeddings, 2,086 jobs (as the
+  11-28 control).
+- **Per model call** (관제탑 full; wall mean / p95 ms, process CPU / wall):
+
+  | call | calls per frame | wall ms | CPU / wall | where |
+  |---|---|---|---|---|
+  | RTMW-l session (≈7.6 crops) | 0.286 | 99.1 / 111.0 | 0.06 | GPU (CoreML CPUAndGPU) |
+  | YOLOX-m | 0.067 | 38.8 / 63.5 | 0.30 | GPU |
+  | SCRFD-10GF (640 x 640) | 0.116 | 137.4 / 212.0 | 4.17 | CPU, ONNX Runtime |
+  | LVFace-B | 0.078 | 75.7 / 102.0 | 5.32 | CPU |
+  | PersonViT-B | 0.090 | 121.6 / 197.0 | 4.08 | CPU |
+  | face job without a face (SCRFD found none) | 0.038 | 127.2 / 202.8 | 4.30 | CPU |
+
+  Whole-run process CPU (관제탑 full, 680 s): face worker 1,611 s (2.4 cores on average), body worker 778 s (1.1),
+  host 185 s, pose worker 94 s. The pose worker's sessions were busy 483 s of 680 s (71 %); without identity 459 of
+  563 s (82 %); 맨까송 without identity 65 of 77 s (84 %).
+- **Per person** (rtmw session share): 12.5-13.2 ms per person on both clips, linear (25-26 / 38-40 / 51-53 ms for
+  2 / 3 / 4). The identity wait grows faster than linear (8 / 20 / 35 / 59 ms on 관제탑): one scorer takes one track's
+  job at a time. A frame with nobody pays a detector run every frame (맨까송, 108 frames: 28 ms).
+- **Commands.** `scripts/stage_timing/prof_run.sh NAME gwan|man full|nobind|faceonly` (one run, through
+  `try-it/guard.sh`), `scripts/stage_timing/prof_all.sh TAG [man|gwan|both]` (all six through the guard, then the
+  table), `scripts/stage_timing/prof_sum.py NAME...` (`summary.json` per run). Outputs: `try-it/testbed/rtgap/prof/`
+  (not in the repository). For the quiet-machine run, after closing the other apps: `prof_all.sh quiet both`
+  (about 45 minutes).
+- **What this does not measure:** realtime mode (the lanes overlap differently there: the live lane does not wait for
+  identity, and L2 forks add pose workers); the quiet-machine case (`prof_all.sh quiet both`, not run yet); GPU vs ANE
+  share inside CoreML (only CPU vs not-CPU is measured).
+
 ## 요약 (한국어)
 
 - **무엇이 문제였나 (맨까송, 프레임 손실 0인데 F1 0.38 vs 0.60):** 동작을 세는 것은 같았습니다(모두 F1 post 0.57, 실시간 0.49). 다른 것은 **누가** 했는지입니다(감스트 맞음 9 vs 4).
