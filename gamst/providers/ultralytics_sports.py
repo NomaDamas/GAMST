@@ -47,7 +47,7 @@ def _sha256(path):
 
 def check_config(config, *, pose=False):
     known = {'path', 'sha256', 'device', 'precision', 'engine', 'imgsz', 'conf', 'iou', 'max_objects', 'half'} | (
-        set() if pose else {'tracker', 'labels'}) | ({'max_poses'} if pose else set())
+        set() if pose else {'tracker', 'labels', 'motion_compensation'}) | ({'max_poses'} if pose else set())
     if set(config) - known or not {'path', 'sha256'} <= set(config):
         raise ValueError(f'the ultralytics worker needs path and sha256; optional {sorted(known - {"path", "sha256"})}')
     if not isinstance(config['sha256'], str) or not re.fullmatch('[0-9a-f]{64}', config['sha256']):
@@ -128,7 +128,8 @@ class UltralyticsObjects:
         self.run = run or dict(device=config.get('device', 'cpu'), precision='fp32', engine='torch', label='given')
         self.spec = self.capability(config)
         self.tracker = config.get('tracker', 'botsort')
-        self._tracker = tracker if tracker is not None or self.tracker is None else self._ultralytics_tracker(self.tracker)
+        self._tracker = tracker if tracker is not None or self.tracker is None else \
+            self._ultralytics_tracker(self.tracker, bool(config.get('motion_compensation', True)))
         names = getattr(model, 'names', {}) or {}
         labels = config.get('labels')
         self.classes = None if labels is None else [index for index, name in names.items() if name in labels]
@@ -136,12 +137,18 @@ class UltralyticsObjects:
             raise ValueError(f'none of {labels} is a class of this model')
 
     @staticmethod
-    def _ultralytics_tracker(name):
-        """Ultralytics' tracker of ``name`` with its default YAML, as ``on_predict_start`` makes it (8.4.212)."""
+    def _ultralytics_tracker(name, motion_compensation=True):
+        """Ultralytics' tracker of ``name`` with its default YAML, as ``on_predict_start`` makes it (8.4.212).
+
+        ``motion_compensation`` False (a fixed camera): BoT-SORT's global motion compensation is off (``gmc_method:
+        none``); on 1080p frames its sparse optical flow took 21.8 ms per frame on a T4 VM's CPU, twice YOLO26-m."""
         from ultralytics.trackers.track import TRACKER_MAP
         from ultralytics.utils import YAML, IterableSimpleNamespace
         from ultralytics.utils.checks import check_yaml
-        cfg = IterableSimpleNamespace(**YAML.load(check_yaml(f'{name}.yaml')))
+        values = YAML.load(check_yaml(f'{name}.yaml'))
+        if not motion_compensation and 'gmc_method' in values:
+            values['gmc_method'] = 'none'
+        cfg = IterableSimpleNamespace(**values)
         return TRACKER_MAP[cfg.tracker_type](args=cfg)
 
     def reset(self):

@@ -98,7 +98,8 @@
     "detect": {
      "candidate": "yolo26.x",
      "settings": {
-      "tracker": "botsort"
+      "tracker": "botsort",
+      "motion_compensation": false
      },
      "choose": null
     },
@@ -125,5 +126,6 @@
   "sports.motion"
  ],
  "limits": "COCO's 'sports ball' class is not trained on billiard balls; touching balls at rest and the cue are not told apart; pocketed balls are not reported",
- "measured": "not yet"
+ "measured": "not yet",
+ "camera": "fixed: camera motion compensation is off in the trackers (BoT-SORT GMC / CMC)"
 }

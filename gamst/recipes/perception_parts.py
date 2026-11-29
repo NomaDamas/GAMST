@@ -849,8 +849,8 @@ MATH = {'kinematics': 'kinematics:MetricKinematics', 'image-trajectories': 'traj
 
 # ---------------------------------------------------------------- sports parts (docs/sports.md)
 
-SETTINGS_KEYS = ('device', 'threshold', 'max_objects', 'tracker', 'labels', 'conf', 'iou', 'imgsz', 'ensemble',
-                 'median_frames', 'median_every_ms', 'half')
+SETTINGS_KEYS = ('device', 'precision', 'engine', 'threshold', 'max_objects', 'tracker', 'labels', 'conf', 'iou', 'imgsz',
+                 'ensemble', 'median_frames', 'median_every_ms', 'half', 'motion_compensation')
 
 
 def _merged(options, context, profile):
