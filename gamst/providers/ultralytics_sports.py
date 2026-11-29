@@ -85,10 +85,14 @@ def _load(path, sha256, device='auto', precision='auto', engine='auto', imgsz=64
     run = plan(device, precision, engine, engines=('tensorrt', 'torch'), fp16_on=('cuda',))
     if run['engine'] == 'tensorrt':
         target = os.path.join(engine_dir(path, run), f'{path.stem}-{imgsz}.engine')
-        if not os.path.exists(target):
-            built = YOLO(str(path)).export(format='engine', half=run['precision'] == 'fp16', imgsz=imgsz, device=0)
-            shutil.move(str(built), target)
-        return YOLO(target), run
+        try:
+            if not os.path.exists(target):
+                built = YOLO(str(path)).export(format='engine', half=run['precision'] == 'fp16', imgsz=imgsz, device=0)
+                shutil.move(str(built), target)
+            return YOLO(target), run
+        except Exception as error:      # an engine that cannot be built here: the same weights in PyTorch instead
+            reason = f'{type(error).__name__}: {error}'.splitlines()[0][:120]
+            run = dict(run, engine='torch', label=run['label'].replace('tensorrt', 'torch') + f' (tensorrt failed: {reason})')
     model = YOLO(str(path))
     model.to(run['device'])
     return model, run
