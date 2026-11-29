@@ -202,6 +202,8 @@ class TrackNetBall:
 
     def reset(self):
         self._frames = deque(maxlen=self.seq_len)       # (ms, RGB uint8 288x512x3)
+        self._device_frames = deque(maxlen=self.seq_len)  # the same frames on the GPU, (3, 288, 512) uint8
+        self._device_median = None
         self._samples, self._last_sample_ms, self._median = [], None, None
         self._pending = {}                              # ms -> [weighted heatmap sum, weight sum]
         self._order = deque()
@@ -213,10 +215,34 @@ class TrackNetBall:
     def _torch_infer(self, stacked):
         import torch
         with torch.no_grad():
-            tensor = torch.from_numpy(stacked[None]).to(self.device, dtype=torch.float16 if self.half else torch.float32)
+            if not torch.is_tensor(stacked):
+                stacked = torch.from_numpy(stacked)
+            tensor = stacked[None].to(self.device, dtype=torch.float16 if self.half else torch.float32)
             if self.device == 'cuda':
                 tensor = tensor.contiguous(memory_format=torch.channels_last)
             return self.model(tensor)[0].float().cpu().numpy()
+
+    @property
+    def _on_gpu(self):
+        return self._infer == self._torch_infer and self.device in ('cuda', 'mps')
+
+    def _stacked_device(self):
+        """The same input as :meth:`_stacked`, built on the GPU from frames uploaded once each (uint8, 0.4 MB) instead of
+        a 27-channel float array copied every frame."""
+        import torch
+        frames = list(self._device_frames)
+        frames = [frames[0]] * (self.seq_len - len(frames)) + frames
+        median = self._device_median
+        if self.bg_mode == 'subtract':
+            channels = [(f.short() - median.short()).abs().sum(0, keepdim=True).clamp(0, 255) for f in frames]
+        elif self.bg_mode == 'subtract_concat':
+            channels = [torch.cat([f.short(), (f.short() - median.short()).abs().sum(0, keepdim=True).clamp(0, 255)])
+                        for f in frames]
+        else:
+            channels = frames
+        stacked = torch.cat(([median] if self.bg_mode == 'concat' else []) + list(channels)).to(
+            torch.float16 if self.half else torch.float32)
+        return stacked / 255.
 
     def _background(self, ms, image):
         import numpy as np
@@ -263,14 +289,21 @@ class TrackNetBall:
         rgb = np.asarray(Image.fromarray(data[:, :, ::-1]).resize((WIDTH, HEIGHT)))
         ms = frame.timestamp_ms
         self._frames.append((ms, rgb))
+        sampled = self._median
         median = self._background(ms, rgb)
+        if self._on_gpu:
+            import torch
+            self._device_frames.append(torch.from_numpy(rgb).to(self.device).permute(2, 0, 1))
+            if median is not sampled or self._device_median is None:
+                self._device_median = torch.from_numpy(median).to(self.device).permute(2, 0, 1)
+        build = self._stacked_device if self._on_gpu else (lambda: self._stacked(median))
         if self.ensemble == 'causal':
-            heatmaps = self._infer(self._stacked(median))       # (seq_len, H, W): one per frame of the window
+            heatmaps = self._infer(build())       # (seq_len, H, W): one per frame of the window
             return self.spec.validate(dict(frames=[self._answer(ms, heatmaps[-1])],
                                            model=self._model_name()))
         if len(self._frames) < self.seq_len:                    # post: full windows only, as the authors
             return self.spec.validate(dict(frames=[], model=self._model_name()))
-        heatmaps = self._infer(self._stacked(median))
+        heatmaps = self._infer(build())
         for position, (at, _) in enumerate(self._frames):
             total = self._pending.get(at)
             if total is None:

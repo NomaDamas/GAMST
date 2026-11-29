@@ -499,6 +499,23 @@ class TrackNetStreamTest(unittest.TestCase):
         self.assertEqual(full['balls'][0]['score'], round((.4 * 1 + .9 * 2 + .4 * 1) / 4, 4))
         self.assertEqual(len(calls), 3)              # padded start windows are not run in post
 
+    def test_the_gpu_window_equals_the_cpu_window(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest('torch')
+        from gamst.providers.tracknet_ball import TrackNetBall
+        for mode in ('concat', 'subtract', 'subtract_concat', ''):
+            ball = TrackNetBall(None, seq_len=3, bg_mode=mode, infer=lambda x: None)
+            rng = np.random.default_rng(0)
+            frames = [rng.integers(0, 256, (288, 512, 3), dtype=np.uint8) for _ in range(2)]
+            median = rng.integers(0, 256, (288, 512, 3), dtype=np.uint8)
+            for index, rgb in enumerate(frames):
+                ball._frames.append((index, rgb))
+                ball._device_frames.append(torch.from_numpy(rgb).permute(2, 0, 1))
+            ball._device_median = torch.from_numpy(median).permute(2, 0, 1)
+            np.testing.assert_allclose(ball._stacked_device().numpy(), ball._stacked(median), atol=1e-6, err_msg=mode)
+
     def test_ensemble_weights_are_the_authors(self):
         from gamst.providers.tracknet_ball import ensemble_weight, input_channels
         self.assertEqual([round(v * 20, 6) for v in ensemble_weight(8)], [1., 2., 3., 4., 4., 3., 2., 1.])
