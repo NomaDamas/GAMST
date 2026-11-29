@@ -329,8 +329,8 @@ def make_plan(goals=(), overrides=(), hardware=None, *, roles=None, dependencies
 
         selection = candidate.as_dict()
         device_models = {"qwen3.asr_1_7b", "nemotron3", "video_depth.large", "factorizephys", "smolvlm.500m"}
-        if ("device" in selection["config"] and selection["config"]["device"] != "auto") or model in device_models:
-            selection["config"]["device"] = device      # "auto" stays: gamst.accel resolves it where the model runs
+        if "device" in selection["config"] or model in device_models:
+            selection["config"]["device"] = device
         selection.update({"model": model, "role": role_id})
         roles[role_id] = selection
 
