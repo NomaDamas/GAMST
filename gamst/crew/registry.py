@@ -309,7 +309,7 @@ def _rfdetr(variant, sha, url, verification, vram=0, source=ESTIMATED):
         (_weight("rf-detr-" + variant + ".pth", url, sha,
                  110 * MIB if variant == "nano" else 500 * MIB),),
         environment="rfdetr-" + variant,
-        config={"device": "cpu"},
+        config={"device": "auto"},      # gamst.accel: CUDA fp16 compiled where there is a GPU, else MPS / CPU
     )
 
 
@@ -357,7 +357,7 @@ def _yolo26(size, pose=False):
         "not measured by GAMST (docs/sports.md)",
         (_weight(name, YOLO26_RELEASE + name, sha, bytes_, "GitHub release asset digest"),),
         environment="ultralytics", python="3.11",
-        config={"device": "cpu"} if pose else {"device": "cpu", "tracker": "botsort"})
+        config={"device": "auto"} if pose else {"device": "auto", "tracker": "botsort"})     # gamst.accel
 
 
 SIGLIP_REV = "7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed"
@@ -625,7 +625,7 @@ ROLES = {
             (_weight("TrackNet_best.pt", "https://drive.google.com/file/d/1CfzE87a0f6LhBp0kniSl1-89zaLCZ8cA/view?usp=sharing",
                      None, 0, "unpinned: inside TrackNetV3_ckpts.zip (TrackNetV3 README)"),),
             environment="tracknet", python="3.11", automatic=False,     # the network is in gamst/providers/tracknet_ball.py
-            config={"device": "cpu", "ensemble": "causal"}),
+            config={"device": "auto", "ensemble": "causal"}),
     }, _defaults("tracknetv3.shuttlecock")),
     "vision.image_embedding": Role("vision.image_embedding", "An embedding of an image crop (team split of players)", {
         "siglip.base_patch16_224": _candidate(
@@ -635,7 +635,7 @@ ROLES = {
             "Roboflow Sports' team-split embedder; the vision tower of model.safetensors only; not measured by GAMST",
             (_weight("model.safetensors", f"https://huggingface.co/google/siglip-base-patch16-224/resolve/{SIGLIP_REV}/model.safetensors",
                      "2c63cb7d1f2e95ba501893cbb8faeb4ea9a3af295498d35097126228659c2af8", 812672320, "Hugging Face LFS digest"),),
-            environment="siglip", python="3.11", config={"device": "cpu"}),
+            environment="siglip", python="3.11", config={"device": "auto"}),
     }, _defaults("siglip.base_patch16_224")),
     "vision.object_track": Role("vision.object_track", "Track IDs for a detector's objects (players), in the Pipeline process", {
         "gamst.ocsort": _candidate(

@@ -15,7 +15,7 @@ class RFDETRObjects:
     and never establishes physical identity or a location outside the image.
     """
     def __init__(self, predictor, *, version, threshold=.5, max_objects=32,
-                 max_age_ms=1000, iou_threshold=.3, ambiguity_margin=.1):
+                 max_age_ms=1000, iou_threshold=.3, ambiguity_margin=.1, runtime=None):
         if not callable(getattr(predictor, 'predict', None)):
             raise ValueError('predictor must expose RF-DETR predict')
         identifier(version, 'model version')
@@ -28,7 +28,7 @@ class RFDETRObjects:
             raise ValueError('max_objects must be 1..64')
         if type(max_age_ms) is not int or not 1 <= max_age_ms <= 10000:
             raise ValueError('max_age_ms must be 1..10000')
-        self.predictor, self.version = predictor, version
+        self.predictor, self.version, self.runtime = predictor, version, runtime
         self.threshold, self.max_objects, self.max_age_ms = threshold, max_objects, max_age_ms
         self.iou_threshold, self.ambiguity_margin = iou_threshold, ambiguity_margin
         self.counter, self.closed = 0, False
@@ -49,8 +49,12 @@ class RFDETRObjects:
             license='Apache-2.0', interpretation='estimate')
 
     @classmethod
-    def from_local(cls, path, *, sha256, device='cpu', variant='nano', **kwargs):
-        """Explicit local loading only; checkpoint digest is required provenance."""
+    def from_local(cls, path, *, sha256, device='cpu', variant='nano', precision='auto', engine='auto', **kwargs):
+        """Explicit local loading only; checkpoint digest is required provenance.
+
+        ``device`` / ``precision`` / ``engine`` ``"auto"``: the fastest way this machine runs the same weights
+        (:mod:`gamst.accel`): on CUDA rfdetr's own optimized snapshot (``inference(compile=True)``: CUDA graphs) in
+        float16; elsewhere its eager export-mode forward in float32."""
         if variant not in cls.VARIANTS:
             raise ValueError('unsupported RF-DETR variant')
         path = Path(path).expanduser().resolve()
@@ -62,8 +66,8 @@ class RFDETRObjects:
                 digest.update(block)
         if digest.hexdigest() != sha256:
             raise ValueError('checkpoint SHA256 mismatch')
-        if device not in ('cpu', 'cuda', 'mps'):
-            raise ValueError('device must be cpu, cuda or mps')
+        if device not in ('cpu', 'cuda', 'mps', 'auto'):
+            raise ValueError('device must be auto, cpu, cuda or mps')
         try:
             from importlib.metadata import version
             installed = version('rfdetr')
@@ -72,11 +76,17 @@ class RFDETRObjects:
             import rfdetr
         except ImportError as exc:
             raise RuntimeError('Install gamst-sdk[detection] in a dedicated runtime') from exc
-        model = getattr(rfdetr, cls.VARIANTS[variant])(pretrain_weights=str(path), device=device)
-        # An inference-only snapshot folds supported operations without compile
-        # caches or CUDA graph side effects. Release the training/source model.
-        predictor = model.inference(compile=False)
-        return cls(predictor, version=installed+'.eager.sha256.'+sha256, **kwargs)
+        from ..accel import plan
+        run = plan(device, precision, engine, engines=('compile', 'torch'), fp16_on=('cuda',))
+        import torch
+        model = getattr(rfdetr, cls.VARIANTS[variant])(pretrain_weights=str(path), device=run['device'])
+        # An inference-only snapshot of the same weights: compiled (CUDA graphs on CUDA) and in float16 where the plan
+        # says so, else the eager export-mode forward. Release the training/source model.
+        predictor = model.inference(compile=run['engine'] == 'compile',
+                                    dtype=torch.float16 if run['precision'] == 'fp16' else torch.float32)
+        kind = 'eager' if run['engine'] == 'torch' else run['engine']
+        return cls(predictor, version=f"{installed}.{kind}.{run['precision']}.sha256.{sha256}", runtime=run['label'],
+                   **kwargs)
 
     def reset(self):
         self.tracks = {}
@@ -211,7 +221,7 @@ class RFDETRObjects:
         output = self.capability(self.version).validate(dict(objects=objects, summary=dict(detected_count=count,
             returned_count=len(objects), truncated=count > len(objects),
             complete_snapshot=count <= len(objects), tracking='class_constrained_iou',
-            detector_mode='frame', width=w, height=h)))
+            detector_mode='frame', width=w, height=h, **({'runtime': self.runtime} if self.runtime else {}))))
         self.tracks = {key: updated[key] for key in ordered[:self.max_objects]}
         self.last_ts, self.shape, self.owner = ts, (h, w), owner
         return output

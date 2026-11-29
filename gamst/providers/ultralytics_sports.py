@@ -23,13 +23,15 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
+import shutil
 from pathlib import Path
 
 from ..capabilities import CapabilitySpec, OutputField
 
 TRACKERS = ('botsort', 'bytetrack')
-DEVICES = ('cpu', 'mps', 'cuda')
+DEVICES = ('auto', 'cpu', 'mps', 'cuda')
 POINTS = 17
 MAX_POSES = 4      # as RTMW: up to 16 frames of 4 people in one private payload (gamst/private_payload.py)
 VERSION = '8.4.212'
@@ -44,7 +46,7 @@ def _sha256(path):
 
 
 def check_config(config, *, pose=False):
-    known = {'path', 'sha256', 'device', 'imgsz', 'conf', 'iou', 'max_objects', 'half'} | (
+    known = {'path', 'sha256', 'device', 'precision', 'engine', 'imgsz', 'conf', 'iou', 'max_objects', 'half'} | (
         set() if pose else {'tracker', 'labels'}) | ({'max_poses'} if pose else set())
     if set(config) - known or not {'path', 'sha256'} <= set(config):
         raise ValueError(f'the ultralytics worker needs path and sha256; optional {sorted(known - {"path", "sha256"})}')
@@ -68,7 +70,10 @@ def check_config(config, *, pose=False):
     return config
 
 
-def _load(path, sha256, device):
+def _load(path, sha256, device='auto', precision='auto', engine='auto', imgsz=640):
+    """(model, plan): the checkpoint run the fastest way this machine allows (:mod:`gamst.accel`). With TensorRT on a
+    CUDA GPU, the same weights are exported once to an engine (fp16 when the plan says so, at ``imgsz``) and cached
+    next to them per GPU; otherwise the PyTorch model, in half precision on CUDA."""
     path = Path(path).expanduser().resolve()
     if not path.is_file() or _sha256(path) != sha256:
         raise ValueError('existing checkpoint with the pinned SHA256 required')
@@ -76,9 +81,21 @@ def _load(path, sha256, device):
     if version('ultralytics') != VERSION:
         raise RuntimeError(f'the ultralytics adapter is validated with ultralytics=={VERSION}')
     from ultralytics import YOLO
+    from ..accel import engine_dir, plan
+    run = plan(device, precision, engine, engines=('tensorrt', 'torch'), fp16_on=('cuda',))
+    if run['engine'] == 'tensorrt':
+        target = os.path.join(engine_dir(path, run), f'{path.stem}-{imgsz}.engine')
+        if not os.path.exists(target):
+            built = YOLO(str(path)).export(format='engine', half=run['precision'] == 'fp16', imgsz=imgsz, device=0)
+            shutil.move(str(built), target)
+        return YOLO(target), run
     model = YOLO(str(path))
-    model.to(device)
-    return model
+    model.to(run['device'])
+    return model, run
+
+
+def _device(run):
+    return 0 if run['device'] == 'cuda' else run['device']
 
 
 class UltralyticsObjects:
@@ -98,10 +115,13 @@ class UltralyticsObjects:
     @classmethod
     def from_local(cls, **config):
         config = check_config(dict(config))
-        return cls(_load(config['path'], config['sha256'], config.get('device', 'cpu')), config)
+        model, run = _load(config['path'], config['sha256'], config.get('device', 'auto'), config.get('precision', 'auto'),
+                           config.get('engine', 'auto'), config.get('imgsz', 640))
+        return cls(model, config, run=run)
 
-    def __init__(self, model, config, tracker=None):
+    def __init__(self, model, config, tracker=None, run=None):
         self.model, self.config = model, dict(config)
+        self.run = run or dict(device=config.get('device', 'cpu'), precision='fp32', engine='torch', label='given')
         self.spec = self.capability(config)
         self.tracker = config.get('tracker', 'botsort')
         self._tracker = tracker if tracker is not None or self.tracker is None else self._ultralytics_tracker(self.tracker)
@@ -135,7 +155,8 @@ class UltralyticsObjects:
         height, width = image.shape[:2]
         options = dict(imgsz=self.config.get('imgsz', 640), conf=self.config.get('conf', .25),
                        iou=self.config.get('iou', .7), classes=self.classes, verbose=False,
-                       device=self.config.get('device', 'cpu'), max_det=self.config.get('max_objects', 64))
+                       device=_device(self.run), max_det=self.config.get('max_objects', 64),
+                       half=self.run['precision'] == 'fp16' and self.run['engine'] == 'torch')
         result = self.model.predict(image, **options)[0]
         found = result.boxes
         objects = []
@@ -162,23 +183,25 @@ class UltralyticsObjects:
                                                   unit='normalized_image')))
         return self.spec.validate(dict(objects=objects, summary=dict(
             detected_count=len(objects), returned_count=len(objects), tracking=f'ultralytics.{self.tracker}',
-            width=int(width), height=int(height))))
+            width=int(width), height=int(height), runtime=self.run['label'])))
 
 
 class UltralyticsPoseModels:
     """YOLO26-pose in the worker: the same calls as :class:`gamst.providers.rtmw_pose.RTMWModels`."""
 
-    def __init__(self, path, sha256, *, device='cpu', imgsz=640, conf=.25, max_poses=4, **_):
+    def __init__(self, path, sha256, *, device='auto', precision='auto', engine='auto', imgsz=640, conf=.25, max_poses=4,
+                 **_):
         check_config(dict(path=path, sha256=sha256, device=device, imgsz=imgsz, conf=conf, max_poses=max_poses), pose=True)
-        self.model = _load(path, sha256, device)
-        self.device, self.imgsz, self.conf, self.max_poses = device, imgsz, conf, int(max_poses)
-        self.version = f'yolo26-pose:{sha256[:16]}'
+        self.model, self.run = _load(path, sha256, device, precision, engine, imgsz)
+        self.imgsz, self.conf, self.max_poses = imgsz, conf, int(max_poses)
+        self.version = f"yolo26-pose:{sha256[:16]}:{self.run['engine']}-{self.run['precision']}"
 
     def infer_batch(self, images, timestamps_ms=None):
         """BGR images -> per image (boxes xyxy, keypoints (n, 17, 2) pixels, scores (n, 17))."""
         import numpy as np
-        results = self.model.predict(list(images), imgsz=self.imgsz, conf=self.conf, device=self.device,
-                                     max_det=self.max_poses, verbose=False)
+        results = self.model.predict(list(images), imgsz=self.imgsz, conf=self.conf, device=_device(self.run),
+                                     max_det=self.max_poses, verbose=False,
+                                     half=self.run['precision'] == 'fp16' and self.run['engine'] == 'torch')
         found = []
         for result in results:
             if result.keypoints is None or result.boxes is None or not len(result.boxes):

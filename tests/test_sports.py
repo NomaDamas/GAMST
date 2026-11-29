@@ -516,7 +516,7 @@ class TrackNetStreamTest(unittest.TestCase):
             torch.save(dict(param_dict=dict(seq_len=3, bg_mode='concat'), model=model.state_dict()), path)
             import hashlib
             digest = hashlib.sha256(open(path, 'rb').read()).hexdigest()
-            ball = TrackNetBall.from_local(path=path, sha256=digest)
+            ball = TrackNetBall.from_local(path=path, sha256=digest, device='cpu')
         with torch.no_grad():
             out = ball.model(torch.zeros(1, 12, 32, 64))
         self.assertEqual(tuple(out.shape), (1, 3, 32, 64))
@@ -580,6 +580,37 @@ class UltralyticsAdapterTest(unittest.TestCase):
             check_config(dict(path='x', sha256='0' * 64, imgsz=641))
         with self.assertRaises(ValueError):
             check_config(dict(path='x', sha256='0' * 64, max_poses=8), pose=True)
+
+
+class AccelTest(unittest.TestCase):
+    """gamst.accel: the same weights run the fastest way the machine allows (simulated machines)."""
+
+    GPU = dict(cuda=True, mps=False, gpu='Tesla T4', capability='7.5', tensorrt=False)
+    GPU_TRT = dict(GPU, tensorrt=True)
+    MAC = dict(cuda=False, mps=True, gpu=None, capability=None, tensorrt=False)
+    CPU = dict(cuda=False, mps=False, gpu=None, capability=None, tensorrt=False)
+
+    def test_auto_follows_the_machine(self):
+        from gamst.accel import plan
+        both = ('tensorrt', 'compile', 'torch')
+        self.assertEqual(plan(engines=both, found=self.GPU_TRT)['engine'], 'tensorrt')
+        self.assertEqual(plan(engines=both, found=self.GPU), dict(device='cuda', precision='fp16', engine='compile',
+                                                                   label='cuda/Tesla T4 fp16 compile'))
+        self.assertEqual(plan(engines=both, found=self.MAC)[('device')], 'mps')
+        self.assertEqual(plan(engines=both, found=self.MAC)['precision'], 'fp32')
+        self.assertEqual(plan(engines=both, found=self.CPU), dict(device='cpu', precision='fp32', engine='torch',
+                                                                   label='cpu fp32 torch'))
+
+    def test_explicit_choices_are_honoured_or_refused(self):
+        from gamst.accel import plan
+        self.assertEqual(plan('cpu', engines=('compile', 'torch'), found=self.GPU)['engine'], 'torch')
+        self.assertEqual(plan(precision='fp32', found=self.GPU)['precision'], 'fp32')
+        with self.assertRaises(ValueError):
+            plan('cuda', found=self.CPU)
+        with self.assertRaises(ValueError):
+            plan(engine='tensorrt', engines=('tensorrt', 'torch'), found=self.GPU)     # TensorRT not installed
+        with self.assertRaises(ValueError):
+            plan('cpu', 'fp16', found=self.GPU)
 
 
 RECIPES = ('racket-rally', 'team-field', 'body-reps', 'swing', 'body-rotation', 'billiards')

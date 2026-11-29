@@ -24,11 +24,11 @@ def _sha256(path):
 
 
 class SigLIPEmbedder:
-    def __init__(self, model, device='cpu'):
-        self.model, self.device = model, device
+    def __init__(self, model, device='cpu', half=False):
+        self.model, self.device, self.half = model, device, half
 
     @classmethod
-    def from_local(cls, path, sha256, device='cpu', **_):
+    def from_local(cls, path, sha256, device='auto', precision='auto', **_):
         import torch
         from safetensors.torch import load_file
         from transformers import SiglipVisionConfig, SiglipVisionModel
@@ -44,9 +44,13 @@ class SigLIPEmbedder:
         missing, unexpected = model.vision_model.load_state_dict(state, strict=False)
         if missing:
             raise ValueError(f'the checkpoint lacks SigLIP vision weights: {missing[:3]}')
-        model.eval().to(device)
+        from ..accel import plan
+        run = plan(device, precision, 'auto', engines=('torch',), fp16_on=('cuda',))
+        model.eval().to(run['device'])
+        if run['precision'] == 'fp16':
+            model = model.half()
         torch.set_grad_enabled(False)
-        return cls(model, device)
+        return cls(model, run['device'], run['precision'] == 'fp16')
 
     def embed(self, image_bgr):
         import numpy as np
@@ -54,7 +58,8 @@ class SigLIPEmbedder:
         from PIL import Image
         image = np.asarray(Image.fromarray(np.ascontiguousarray(image_bgr[:, :, ::-1])).resize((224, 224), Image.BICUBIC),
                            dtype=np.float32) / 255.
-        tensor = torch.from_numpy(((image - .5) / .5).transpose(2, 0, 1)[None]).to(self.device)
+        tensor = torch.from_numpy(((image - .5) / .5).transpose(2, 0, 1)[None]).to(
+            self.device, dtype=torch.float16 if self.half else torch.float32)
         # Roboflow Sports (sports/common/team.py): the mean of the last hidden state over the patches
-        output = self.model(pixel_values=tensor).last_hidden_state[0].mean(dim=0)
+        output = self.model(pixel_values=tensor).last_hidden_state[0].float().mean(dim=0)
         return output.cpu().numpy().astype('<f4').tolist()

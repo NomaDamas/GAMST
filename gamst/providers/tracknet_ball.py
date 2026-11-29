@@ -134,15 +134,15 @@ def locate(heatmap, threshold=.5):
 
 
 def check_config(config):
-    known = {'path', 'sha256', 'device', 'ensemble', 'threshold', 'median_frames', 'median_every_ms'}
+    known = {'path', 'sha256', 'device', 'precision', 'engine', 'ensemble', 'threshold', 'median_frames', 'median_every_ms'}
     if set(config) - known or not {'path', 'sha256'} <= set(config):
         raise ValueError(f'tracknet.ball needs path and sha256; optional {sorted(known - {"path", "sha256"})}')
     if not isinstance(config['sha256'], str) or not re.fullmatch('[0-9a-f]{64}', config['sha256']):
         raise ValueError('a lowercase checkpoint SHA256 is required')
     if config.get('ensemble', 'causal') not in ENSEMBLES:
         raise ValueError(f'ensemble is one of {ENSEMBLES}')
-    if config.get('device', 'cpu') not in ('cpu', 'mps', 'cuda'):
-        raise ValueError('device is cpu, mps or cuda')
+    if config.get('device', 'auto') not in ('auto', 'cpu', 'mps', 'cuda'):
+        raise ValueError('device is auto, cpu, mps or cuda')
     return config
 
 
@@ -166,16 +166,26 @@ class TrackNetBall:
         path = Path(config['path']).expanduser().resolve()
         if not path.is_file() or _sha256(path) != config['sha256']:
             raise ValueError('existing TrackNetV3 checkpoint with the pinned SHA256 required')
-        device = config.get('device', 'cpu')
+        from ..accel import plan
+        run = plan(config.get('device', 'auto'), config.get('precision', 'auto'), config.get('engine', 'auto'),
+                   engines=('torch',), fp16_on=('cuda',))
+        device = run['device']
         checkpoint = torch.load(str(path), map_location='cpu', weights_only=False)
         params = checkpoint['param_dict']
         seq_len, bg_mode = int(params['seq_len']), params.get('bg_mode') or ''
         model = network(input_channels(seq_len, bg_mode), seq_len)
         model.load_state_dict(checkpoint['model'])
         model.eval().to(device)
-        return cls(model, seq_len=seq_len, bg_mode=bg_mode, device=device,
+        if device == 'cuda':
+            torch.backends.cudnn.benchmark = True       # one input shape: let cuDNN pick its fastest kernels once
+            model = model.to(memory_format=torch.channels_last)
+        if run['precision'] == 'fp16':
+            model = model.half()
+        ball = cls(model, seq_len=seq_len, bg_mode=bg_mode, device=device,
                    **{key: config[key] for key in ('ensemble', 'threshold', 'median_frames', 'median_every_ms') if key in config},
                    version=config['sha256'][:16])
+        ball.half, ball.runtime = run['precision'] == 'fp16', run['label']
+        return ball
 
     def __init__(self, model, *, seq_len, bg_mode='concat', device='cpu', ensemble='causal', threshold=.5,
                  median_frames=15, median_every_ms=500, version='custom', infer=None):
@@ -186,6 +196,7 @@ class TrackNetBall:
         self.median_frames, self.median_every_ms = int(median_frames), int(median_every_ms)
         self.weight = ensemble_weight(self.seq_len)
         self._infer = infer or self._torch_infer
+        self.half, self.runtime = False, None
         self.spec = self.capability(dict(path='-', sha256='0' * 64, ensemble=ensemble))
         self.reset()
 
@@ -202,8 +213,10 @@ class TrackNetBall:
     def _torch_infer(self, stacked):
         import torch
         with torch.no_grad():
-            tensor = torch.from_numpy(stacked[None]).float().to(self.device)
-            return self.model(tensor)[0].detach().cpu().numpy()
+            tensor = torch.from_numpy(stacked[None]).to(self.device, dtype=torch.float16 if self.half else torch.float32)
+            if self.device == 'cuda':
+                tensor = tensor.contiguous(memory_format=torch.channels_last)
+            return self.model(tensor)[0].float().cpu().numpy()
 
     def _background(self, ms, image):
         import numpy as np
@@ -254,9 +267,9 @@ class TrackNetBall:
         if self.ensemble == 'causal':
             heatmaps = self._infer(self._stacked(median))       # (seq_len, H, W): one per frame of the window
             return self.spec.validate(dict(frames=[self._answer(ms, heatmaps[-1])],
-                                           model=f'tracknetv3:{self.version}:{self.ensemble}'))
+                                           model=self._model_name()))
         if len(self._frames) < self.seq_len:                    # post: full windows only, as the authors
-            return self.spec.validate(dict(frames=[], model=f'tracknetv3:{self.version}:{self.ensemble}'))
+            return self.spec.validate(dict(frames=[], model=self._model_name()))
         heatmaps = self._infer(self._stacked(median))
         for position, (at, _) in enumerate(self._frames):
             total = self._pending.get(at)
@@ -269,7 +282,10 @@ class TrackNetBall:
             total[2] += 1
         # the window's first frame is in no later window: it is decided now
         answers = [self._decided(self._order.popleft())]
-        return self.spec.validate(dict(frames=answers, model=f'tracknetv3:{self.version}:{self.ensemble}'))
+        return self.spec.validate(dict(frames=answers, model=self._model_name()))
+
+    def _model_name(self):
+        return f'tracknetv3:{self.version}:{self.ensemble}' + (f' ({self.runtime})' if self.runtime else '')
 
     def _decided(self, at):
         weighted, plain, windows = self._pending.pop(at)
@@ -281,5 +297,5 @@ class TrackNetBall:
         answers = []
         while self._order:
             answers.append(self._decided(self._order.popleft()))
-        return self.spec.validate(dict(frames=answers, model=f'tracknetv3:{self.version}:{self.ensemble}')) \
+        return self.spec.validate(dict(frames=answers, model=self._model_name())) \
             if answers else None
