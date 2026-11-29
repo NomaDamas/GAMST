@@ -18,8 +18,9 @@ the pose model then runs once on all their crops. Measured on an M2 Pro (CoreML,
 per crop for 4-8 (docs/measurements/testbed-2026-11-26.md). In a batch, a frame without a detection uses the box of
 the latest frame before the batch.
 
-``device``: ``cpu`` (ONNX Runtime CPU) or ``coreml`` (ONNX Runtime CoreML execution provider, ML Program format, on
-the GPU and CPU: ``compute_units``; macOS). Joint positions leave the worker only as the private payload of
+``device``: ``cpu`` (ONNX Runtime CPU), ``coreml`` (ONNX Runtime CoreML execution provider, ML Program format, on
+the GPU and CPU: ``compute_units``; macOS) or ``cuda`` (ONNX Runtime CUDA execution provider, ``onnxruntime-gpu``; one
+session takes every batch size, all crops of a call in one run; refused if CUDA does not take the session). Joint positions leave the worker only as the private payload of
 ``rtmw.pose`` and leave the module only as the derived input ``joints`` (:class:`PoseChannels` reads them with
 ``mapping=COCO_WHOLEBODY_BODY``).
 """
@@ -45,7 +46,7 @@ MIN_VISIBILITY = .3     # rtmlib's keypoint threshold (``format_result``, ``draw
 # raw score too, and below 1 clipping changes nothing.
 HAND_MIN_RAW_SCORE = 3.
 RAW_LIMIT = 100.        # the private payload's bound (``private_payload.CONTRACTS``); raw scores measured are below 12
-DEVICES = ('cpu', 'coreml')
+DEVICES = ('cpu', 'coreml', 'cuda')
 COMPUTE_UNITS = ('ALL', 'CPUAndGPU', 'CPUOnly', 'CPUAndNeuralEngine')
 # One call of the worker: at most MAX_FRAMES consecutive frames and MAX_POSES people in each (the private payload
 # carries their joints together); the pose model runs on at most MAX_CROPS crops per session call.
@@ -113,6 +114,22 @@ def coreml_providers(compute_units, cache, sha, name, **extra):
 
 
 TEMP_NAME = r'onnxruntime-[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}-(\d+)-[0-9A-F]+(\.mlmodelc|\.mlpackage)?'
+
+
+def cuda_session(path, options=None):
+    """An ONNX Runtime session on the CUDA execution provider (``onnxruntime-gpu``), refused when CUDA did not take it:
+    ONNX Runtime falls back to the CPU silently, and a CPU run would then be reported as a GPU one."""
+    import onnxruntime as ort
+    # CUDA and cuDNN from their PyPI wheels (``onnxruntime-gpu[cuda,cudnn]``) are not on the loader's path: loaded
+    # here first (ONNX Runtime >= 1.21), else the CUDA provider fails to load (libcublasLt) and the CPU takes over.
+    if getattr(ort, 'preload_dlls', None) is not None:
+        ort.preload_dlls()
+    session = ort.InferenceSession(str(path), options, providers=[('CUDAExecutionProvider', {'device_id': 0}),
+                                                                   'CPUExecutionProvider'])
+    if 'CUDAExecutionProvider' not in session.get_providers():
+        raise RuntimeError(f'{Path(path).name}: the CUDA execution provider is not available '
+                           f'(onnxruntime {ort.__version__}: {ort.get_available_providers()})')
+    return session
 
 
 def clear_dead_coreml_temp(folder=None):
@@ -194,6 +211,17 @@ class RTMWModels:
             name = self.pose.session.get_inputs()[0].name
             for size, session in [(1, self.pose.session), *self._fixed.items()]:
                 session.run(None, {name: np.zeros((size, 3, height, width), 'f4')})
+        elif device == 'cuda':
+            self.detector.session = cuda_session(det_path)
+            self.pose.session = cuda_session(path)
+            # One session for every batch size (CUDA takes dynamic shapes): all crops of a call in one run. The first
+            # run of each size picks its kernels: done here for every size, not on the first frames.
+            self._fixed = {size: self.pose.session for size in range(int(max_crops), 1, -1)}
+            height, width = self.pose.model_input_size[1], self.pose.model_input_size[0]
+            name = self.pose.session.get_inputs()[0].name
+            for size in range(1, int(max_crops) + 1):
+                self.pose.session.run(None, {name: np.zeros((size, 3, height, width), 'f4')})
+            self.detector(np.zeros((360, 640, 3), 'uint8'))
         self.det_every_ms, self.max_poses, self.max_crops = int(det_every_ms), int(max_poses), int(max_crops)
         self._mean = np.asarray(self.pose.mean, 'f4')
         self._std = np.asarray(self.pose.std, 'f4')
