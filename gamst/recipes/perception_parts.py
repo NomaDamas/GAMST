@@ -849,6 +849,7 @@ MATH = {'kinematics': 'kinematics:MetricKinematics', 'image-trajectories': 'traj
 
 # ---------------------------------------------------------------- sports parts (docs/sports.md)
 
+ENGINE_START_S = 900     # a model worker's first start may build an optimized engine for this GPU (gamst.accel)
 SETTINGS_KEYS = ('device', 'precision', 'engine', 'threshold', 'max_objects', 'tracker', 'labels', 'conf', 'iou', 'imgsz',
                  'ensemble', 'median_frames', 'median_every_ms', 'half', 'motion_compensation')
 
@@ -870,7 +871,8 @@ async def _detect(options, context):
     from ..crew.registry import candidate
     chosen = candidate('vision.detect', options.get('candidate', 'rfdetr.nano'))
     config, python, _ = _merged(options, context, chosen.provider_profile)
-    module = await open_worker(python, chosen.provider_profile, config)
+    # gamst.accel may build a TensorRT engine on the first start on this GPU (about 3 min for YOLO26 on a T4)
+    module = await open_worker(python, chosen.provider_profile, config, startup_timeout=ENGINE_START_S)
     return dict(module=module, spec=module.spec)
 
 
@@ -882,7 +884,7 @@ async def _ball_model(options, context):
     config, python, _ = _merged(options, context, chosen.provider_profile)
     if context.get('timing') == 'post' and 'ensemble' not in (options.get('settings') or {}):
         config['ensemble'] = 'weight'       # a finished file: the authors' temporal ensemble (docs/sports.md)
-    module = await open_worker(python, chosen.provider_profile, config)
+    module = await open_worker(python, chosen.provider_profile, config, startup_timeout=ENGINE_START_S)
     return dict(module=module, spec=module.spec)
 
 
