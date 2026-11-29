@@ -49,7 +49,8 @@ EN_PHRASES = [
     ('감스트 목소리로 정정', "corrected to Gamst's voice"), ('불확실에서 확정', 'uncertain → final'), ('검증 결정', 'verified'),
     ('검증 통과', 'verified'), ('부분 인식', 'partial'), ('실시간', 'live'), ('목소리 점수', 'voice score'),
     ('+1 들림', '+1 heard'), ('+1 추가', '+1 added'), ('-1 취소', '-1 revoked'), ('-1 보류', '-1 held'),
-    ('찾기 모드', 'search mode'), ('인식기끼리 다름', 'recognisers disagree'), ('목소리 점수 낮음', 'low voice score'),
+    ('늦은 정정: 다른 레인의 얼굴로 같은 사람을 이어붙임', 'late correction: the same person, by a face another lane saw'),
+    ('모름', 'unknown'), ('찾기 모드', 'search mode'), ('인식기끼리 다름', 'recognisers disagree'), ('목소리 점수 낮음', 'low voice score'),
     ('인식 신뢰도 낮음', 'low recogniser confidence'), ('세지 않았을 말', 'would not have counted'), ('후보', 'candidate'),
     ('목소리 겹침', 'voices overlap'), ('말소리 없음', 'no speech'), ('다시 들어도 없음', 'not heard again'),
     ('화자 없음', 'no speaker'), ('화자 불명', 'unknown speaker'), ('인식기 하나만 들음', 'heard by one recogniser'),
@@ -172,7 +173,8 @@ def hud_timeline(report, count, other=None, at_spoken=False):
     A word another voice was first given that a later lane gives to the person (an event that ``replaces`` it) is one
     item: shown as another voice's, then added. ``changes``: every moment a word's count or state changed after it was
     first shown, ``(at_s, delta, kind, item)`` with ``kind`` one of ``live`` (L1 counted it), ``added``, ``final``,
-    ``revoked``, ``uncertain``; nothing is applied before it was decided.
+    ``revoked``, ``uncertain``, ``who`` (who did it changed, learned late: "모름 → 감스트", delta 0); nothing is applied
+    before it was decided.
 
     ``at_spoken``: a replay for presentation, not what was known live: each word shows only its final state, at the moment
     it was said (the video must say so; ``render`` writes a line).
@@ -223,6 +225,9 @@ def hud_timeline(report, count, other=None, at_spoken=False):
                 changes.append((at, 1, 'live' if at_spoken else 'heard' if state == 'heard' else 'live'
                                 if state == 'provisional' and step.get('by') in L1_BY else 'added', item))
             continue
+        if state == before and step.get('who'):
+            changes.append((at, 0, 'who', item))     # who did it, learned late (identity_stitch): 모름 -> 감스트
+            continue
         if state == before or before == 'heard' and state == 'provisional':
             continue      # a heard word L1 committed: the same word, already counted
         kind = 'added' if now and not was else 'final' if state == 'final' else state if was else None
@@ -250,6 +255,11 @@ def change_line(kind, item):
     Search mode (gamst.counting): a word counted only because it was searched for says so, "확정 #4 후보" with the reason
     it would not have counted."""
     reason, candidate = None, None
+    if kind == 'who':
+        step = next(step for _, _, step in reversed(item['steps']) if step.get('who'))
+        named = lambda who: '모름' if who in (None, '', 'unknown') else str(who)
+        number = f" #{item['number']}" if item.get('number') else ''
+        return f"{named(step.get('who_before'))} → {named(step['who'])}{number}", '늦은 정정: 다른 레인의 얼굴로 같은 사람을 이어붙임'
     for _, state, step in item['steps']:
         if state in ('revoked', 'uncertain') and step.get('reason'):
             reason = step['reason']
@@ -275,7 +285,8 @@ def change_line(kind, item):
     return f"+1{number}", '실시간'
 
 
-CHANGE_COLOR = {'revoked': REC, 'uncertain': UNCERTAIN, 'added': GOOD, 'final': GOOD, 'live': GOOD, 'heard': HEARD}
+CHANGE_COLOR = {'revoked': REC, 'uncertain': UNCERTAIN, 'added': GOOD, 'final': GOOD, 'live': GOOD, 'heard': HEARD,
+                'who': ACCENT}
 
 
 def render(report, video, out, *, title, count, other=None, support=None, count_label='counted', other_label='not counted',

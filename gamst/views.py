@@ -111,6 +111,10 @@ def event_line(event, korean=False):
     revision = event.get('event') == 'event.revision'
     state = event.get('state') or ('final' if not revision else '?')
     what = event.get('term') or short(event.get('label')) or event.get('event', '')
+    if revision and isinstance(event.get('who'), str):     # who did it, learned late: 모름 -> 감스트
+        named = lambda who: ('모름' if korean else 'unknown') if who in (None, '', 'unknown') else str(who)
+        return '  '.join([f"-> {named(event.get('who_before'))} → {named(event['who'])}", str(what),
+                          f"({event['reason']})" if event.get('reason') else ''])
     parts = [('-> ' if revision else '+ ') + (STATE_WORD.get(state, state) if korean else state), str(what)]
     if event.get('event') == 'term.other_voice':
         parts[0] = '  다른 목소리' if korean else '  other voice'

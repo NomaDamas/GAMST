@@ -163,6 +163,9 @@ class TrackExemplar(ExemplarEvents):
             item = dict(item, track_id=track, who=who, track_index=item.get('index'), **({'person_id': person}
                                                                                           if person else {}))
             if item['event'] == 'exemplar.matched':
+                # a stable id: a later lane may revise who did it (event.revision, gamst.counting)
+                item['event_id'] = ':'.join(str(part) for part in (
+                    'match', item.get('reference_id') or self.label, track, item.get('start_ms'), item.get('track_index')))
                 self._count += 1
                 self._counted.append((track, item['end_ms']))
                 del self._counted[:-MAX_EVENTS_KEPT]

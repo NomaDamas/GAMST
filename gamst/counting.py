@@ -17,6 +17,10 @@ counted at once; its times are an estimate. The final hearing of the same turn r
 carries ``start_ms`` / ``end_ms`` gives a heard event those times (:func:`with_state`; ``heard_start_ms`` /
 ``heard_end_ms`` keep the estimate).
 
+A revision may also say ``who`` (and ``person_id``, ``who_before``): who did the event, learned late (a person carried
+across realtime lanes, ``reason: identity_stitch``, :mod:`gamst.providers.identity_stitch`); the event then reads with that
+``who`` (``who_when_counted``: what it said when counted), its state unchanged.
+
 An event without ``state`` is final as committed. The newest revision of an ``event_id`` decides its state. A count
 is of provisional and final events; revoked and uncertain ones are listed in ``states`` but not counted, unless ``where``
 asks for a state (``{"state": "revoked"}``). ``uncertain`` is neither said nor not said (overlapped speech whose voice
@@ -103,20 +107,27 @@ def state_of(item, revised):
 
 
 def with_state(item, revised):
-    """The event as it stands now: its resolved ``state``, and what revised it (``revised_by``)."""
+    """The event as it stands now: its resolved ``state``, and what revised it (``revised_by``). A revision that says
+    ``who`` (who did it, learned late: :mod:`gamst.providers.identity_stitch`) gives the event that ``who`` (and
+    ``person_id``); ``who_when_counted`` keeps what it said when it was counted."""
     if not isinstance(item.get('event_id'), str) and 'state' not in item:
         return item
     state, found = state_of(item, revised)
     if found is None:
-        return item if item.get('state') == state else dict(item, state=state)
+        # an event with an id that nothing revised and that said no state: as committed (final), unchanged
+        return item if item.get('state') == state or 'state' not in item else dict(item, state=state)
     revision, record = found
+    if isinstance(revision.get('who'), str):
+        item = dict(item, who=revision['who'], **({'who_when_counted': item['who']} if 'who' in item and
+                                                  'who_when_counted' not in item else {}),
+                    **({'person_id': revision['person_id']} if revision.get('person_id') else {}))
     if item.get('state') == 'heard' and all(type(revision.get(key)) is int for key in ('start_ms', 'end_ms')):
         item = dict(item, start_ms=revision['start_ms'], end_ms=revision['end_ms'], heard_start_ms=item.get('start_ms'),
                     heard_end_ms=item.get('end_ms'),
                     **{key: revision[key] for key in ('word_timed', 'word_ids') if key in revision})
     return dict(item, state=state, **({'candidate': True} if revision.get('candidate') else {}), revised_by=dict(
         record_id=record.get('id'), timestamp_ms=record.get('timestamp_ms'),
-        **{key: revision[key] for key in ('reason', 'basis', 'candidate') if key in revision}))
+        **{key: revision[key] for key in ('reason', 'basis', 'candidate', 'who_before') if key in revision}))
 
 
 def gaps_of(records, capability=None):

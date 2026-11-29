@@ -455,13 +455,16 @@ class PersonBinding:
     # Its events are about the tracks of the lane that made them (an L2 fork's are ``<track>@<ms>``): who a track is is
     # state, not a count, so the Pipeline keeps them whole in every lane (no owned-range trim, no merge across lanes).
     events_by_lane = True
+    # who a track is may be learned late (identity_stitch): the Pipeline then revises the who of the stored events of
+    # the modules that read this one (gamst.pipeline.Pipeline._revise_who)
+    revises_who = True
 
     def __init__(self, face=None, body=None, *, references=('person',), session=None, face_threshold=.35,
                  face_reject=.15, body_threshold=.8, margin=.05, face_every_ms=200, confirm_every_ms=1000,
                  body_every_ms=500, lost_ms=5000, continue_ms=1000, continue_iou=.3, body_reject=.6, session_size=32,
                  max_images=32, face_indices=MEDIAPIPE_FACE_POINTS, anonymous=True, scene_cuts=True,
                  appearance_across_cuts=False, switch_threshold=None, switch_after=2, scene_threshold=None,
-                 reject_after=1, reach_back=False, wait_for_scores=False):
+                 reject_after=1, reach_back=False, wait_for_scores=False, stitch=True):
         """Without a face and a body model it binds nobody (no person can be enrolled into it either).
 
         ``anonymous``: every face that is nobody known yet starts a person of its own (P1, P2, ...), so everyone is
@@ -480,7 +483,8 @@ class PersonBinding:
         the track's start, never over the person's other bindings or a face of the track that said someone else.
         ``wait_for_scores`` (a finished file, ``--timing post``): each frame waits until the face and body scores it asked
         for are back, so none is replaced or dropped as stale; they are decided on at the next frame. Realtime keeps
-        the scorer beside the lane (off)."""
+        the scorer beside the lane (off). ``stitch``: in realtime, who a track is is carried across L1/L2 boundaries
+        (:mod:`.identity_stitch`); a run without L2 forks is not changed by it."""
         if not face_reject <= face_threshold:
             raise ValueError('require face_reject <= face_threshold')
         import secrets
@@ -499,7 +503,8 @@ class PersonBinding:
                           session_size=session_size, max_images=max_images, face_indices=self.face_indices,
                           anonymous=anonymous, scene_cuts=scene_cuts, appearance_across_cuts=appearance_across_cuts,
                           switch_threshold=switch_threshold, switch_after=switch_after, scene_threshold=scene_threshold,
-                          reject_after=reject_after, reach_back=reach_back, wait_for_scores=wait_for_scores)
+                          reject_after=reject_after, reach_back=reach_back, wait_for_scores=wait_for_scores,
+                          stitch=stitch)
         self.wait_for_scores = bool(wait_for_scores)
         self.reject_after = max(1, int(reject_after))
         self.reach_back = bool(reach_back)
@@ -517,6 +522,9 @@ class PersonBinding:
         self.persons, self._values, self._ids, self.names = [], {}, {}, {}     # names: person id -> name or None
         self.counts = dict(face_embeddings=0, body_embeddings=0, unpaired_images=0, frames=0, scored_frames=0)
         self.scorer = _Scorer(face, body)
+        from .identity_stitch import IdentityStitch
+        self.stitch = IdentityStitch(face_reject=face_reject, names=self.names) if stitch else None
+        self._window = None     # an L2 fork: the interval whose live frames it compares with (identity_stitch)
         self.reset()
 
     # ------------------------------------------------------------------ references
@@ -613,7 +621,16 @@ class PersonBinding:
         # one registry of persons for the run: a fork's new person gets the next id of the run, not its own P1
         twin.persons, twin.names, twin._ids, twin._values = self.persons, self.names, self._ids, self._values
         twin.bindings.names = self.names
+        twin.stitch = self.stitch       # one chain of who across the run's lanes
         return twin
+
+    def l2_window(self, key, from_ms, start_ms, until_ms):
+        """The Pipeline cut an L2 interval (``key``): its fork processes ``from_ms..until_ms``; the live lane keeps its
+        poses of those frames for the fork to compare with (:mod:`.identity_stitch`). Merged into the snapshot."""
+        if self.stitch is None:
+            return None
+        self.stitch.window(key, from_ms, until_ms)
+        return dict(stitch_window=key)
 
     def snapshot(self):
         """At a cut: the bound tracks' last boxes and who they are, the frame they are from (``at_ms``), and this
@@ -632,6 +649,7 @@ class PersonBinding:
         self._handover_ms = (state or {}).get('at_ms')     # boxes of that frame: handed over there, not before
         self._cut_tracks = list((state or {}).get('tracks') or ())
         self._cut_released = dict((state or {}).get('released') or {})
+        self._window = (state or {}).get('stitch_window')
         for person in self.persons:
             for embedding in ((state or {}).get('session') or {}).get(person.key) or ():
                 person.session.append(embedding)
@@ -691,11 +709,30 @@ class PersonBinding:
         self._handover, self._handover_ms, self._namespace, self._last_ms = [], None, None, None
         self._cut_tracks, self._cut_released, self._origins = [], {}, {}    # an L2 fork: the live tracks at the cut
         self._scene = {}      # track -> its segment in this scene: first, last, looks, faces, bound (_propagate)
+        if getattr(self, 'stitch', None) is not None and not getattr(self, '_forked', False):
+            self.stitch.clear()
         for person in self.persons:
             person.session.clear()
 
+    def who_now(self, track, at_ms):
+        """``(who, person_id)`` a reader of the stored bindings resolves for ``track`` at ``at_ms`` (every lane's bindings,
+        stitched ones too: :func:`resolve` on :func:`intervals_of`), or None when no binding covers it."""
+        if self.stitch is None:
+            return None
+        for low, high, person in reversed(self.stitch._bound(track)):
+            if low <= at_ms <= high:
+                return (self.bindings.name(person), person) if person in self.names else (person, None)
+        return None
+
+    def _lane(self):
+        """This lane's name for the stitcher: the live lane's, or a fork's namespace."""
+        from .identity_stitch import LIVE
+        return str(self._namespace) if getattr(self, '_forked', False) else LIVE
+
     async def close(self):
         if getattr(self, '_shares_models', False):
+            if self.stitch is not None and getattr(self, '_forked', False):
+                self.stitch.done(self._lane() if self._namespace is not None else None, self._window)
             return
         await self.scorer.stop()
         for embedder in (self.face, self.body):
@@ -810,6 +847,8 @@ class PersonBinding:
                 state['face_embedding'] = face
                 state['face_seen_ms'] = ts
                 against = state.setdefault('against', {})      # the last face of this track that was not that person
+                if self.stitch is not None:
+                    self.stitch.face(track, ts, state['face'])
                 for key, value in state['face'].items():
                     if value is not None and value < self.face_reject:
                         against[key] = ts
@@ -1190,6 +1229,30 @@ class PersonBinding:
                                               continued_by=event['track_id']))
         return found
 
+    def _stitch_frame(self, candidates, ts, events):
+        """:mod:`.identity_stitch`: the live lane keeps its poses of boundary frames, a fork compares its own with them;
+        then the bindings the stitcher asked of this lane (a track it still follows that a chain says is a person): bound
+        at this frame like a handover (back to the track's start, never over the person's other bindings or a face of
+        the track that said someone else), unless the track holds someone or the person is on another track here."""
+        poses = {track: pose for track, (pose, _) in candidates.items() if not track.startswith('frame:')}
+        lane = self._lane()
+        if not getattr(self, '_forked', False) or self._namespace is not None:
+            self.stitch.lane(lane, self, ts)
+        if getattr(self, '_forked', False):
+            self.stitch.compare(self._window, ts, poses)
+        else:
+            self.stitch.observe(ts, poses)
+        bindings = self.bindings
+        for track, person, source in self.stitch.take(lane):
+            if track not in candidates or bindings.who(track) is not None or bindings.holder(person) is not None:
+                continue
+            against = (candidates[track][1].get('against') or {}).get(person)
+            found = bindings.bind(track, person, ts, 'stitch', floor=against)
+            for item in found if isinstance(found, list) else [found] if found else []:
+                if item.get('event') == 'person.bound':
+                    item['stitched_from'] = source
+                events.append(item)
+
     def _duplicates(self, candidates, ts, events):
         """``{track: kept track}``: poses of this frame that are one body seen twice (:func:`person_match.duplicates`:
         box overlap and joints that agree; the track seen first is kept). A duplicate is not scored, bound or counted
@@ -1291,6 +1354,8 @@ class PersonBinding:
         candidates = {track: item for track, item in candidates.items() if track not in doubles}
         if (self._handover or self._cut_tracks) and (self._handover_ms is None or ts >= self._handover_ms):
             self._hand_over(candidates, ts, events)
+        if self.stitch is not None:
+            self._stitch_frame(candidates, ts, events)
         for track, (_, scores) in candidates.items():
             if scores.get('switch_at') is not None:
                 self._split_track(track, scores['switch_at'], ts, events, 'appearance')
@@ -1308,6 +1373,9 @@ class PersonBinding:
             flat.extend(item if isinstance(item, list) else [item] if item else [])
         if self._origins:
             flat += self._reach_back_live(flat, ts)
+        if self.stitch is not None:
+            self.stitch.learn(flat)
+            flat += self.stitch.decide(self._lane(), ts)
         for key in self._named:
             flat.append(dict(event='person.named', person_id=key, who=self.names[key], end_ms=ts))
         self._named = []
@@ -1381,13 +1449,22 @@ class PersonBinding:
         events = [self.bindings.unbind(track, state['last_ms'], 'end_of_input')
                   for track, state in list(self.bindings.tracks.items()) if state['who'] is not None]
         events = [item for item in events if item]
+        if self.stitch is not None:
+            self.stitch.learn(events)
+            if getattr(self, '_forked', False) and self._last_ms is not None:
+                # its last frames voted: decide now (not at the next quarter second), then its tracks end here and what
+                # is stitched to them later is closed
+                self.stitch.urgent = self.stitch.dirty
+                events += self.stitch.decide(self._lane(), self._last_ms)
+                self.stitch.done(self._lane() if self._namespace is not None else None, self._window)
         return self.spec.validate(dict(tracks=[], events=events, **self._held())) if events else None
 
     def status(self):
         delays = sorted(self.delays)
         return dict(self.counts, persons=[person.name or person.key for person in self.persons], waiting_images=len(self._images),
                     tracks=len(self.bindings.tracks), waiting_jobs=self.scorer.waiting(self), scored_jobs=self.scorer.done,
-                    decision_delay_ms=dict(p50=delays[len(delays) // 2], max=delays[-1], n=len(delays)) if delays else None)
+                    decision_delay_ms=dict(p50=delays[len(delays) // 2], max=delays[-1], n=len(delays)) if delays else None,
+                    **({'stitch': self.stitch.status()} if self.stitch is not None else {}))
 
 
 def persons_file(run, *, names=None):

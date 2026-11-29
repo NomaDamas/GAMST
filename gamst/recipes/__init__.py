@@ -1416,7 +1416,8 @@ def event_states(rows, known, *, paced=False, events=None):
                           **({'by': item['decided_by']} if item.get('decided_by') else {}))]
             for change, record in history.get(item['event_id'], ()):
                 steps.append(dict(state=change['state'], capture_ms=record['timestamp_ms'], decided_ms=decided(record),
-                                  **{key: change[key] for key in ('reason', 'basis', 'by', 'candidate') if change.get(key)}))
+                                  **{key: change[key] for key in ('reason', 'basis', 'by', 'candidate', 'who', 'who_before')
+                                     if change.get(key)}))
             entry['history'] = steps
             found.append(entry)
     return found

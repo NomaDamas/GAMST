@@ -120,6 +120,7 @@ SPILL_FRAMES = 1_000_000                 # frames a ``backlog="spill"`` lane may
 SAMPLES = ('newest',)                    # ``sample``: how a lane that is busy takes frames (declared, not lost)
 BACKLOGS = ('spill',)                    # ``backlog``: how a lane keeps the frames it has not processed
 SAME_EVENT_MS = 100                      # two lanes' events this close (same label, person) are one (L2 safety net)
+REVISE_SLACK_MS = 10_000                 # an event is stored at most this long after its end (who revisions look there)
 MAX_OFFSET_MS = 600_000                  # an input's declared clock correction
 LOG = 512                                # gap intervals and timings kept per module
 GAP_RECORD_S = 1.                        # at most one gap record per place and second; merged in between
@@ -733,9 +734,14 @@ class Pipeline:
         catch['skips'] += 1
         snapshots = {}
         for member in chain:        # the state a fork takes over (a person lock), where a module can give it
-            snapshot = getattr(self.modules[member]['module'], 'snapshot', None)
+            module = self.modules[member]['module']
+            snapshot = getattr(module, 'snapshot', None)
             if callable(snapshot):
                 snapshots[member] = await _call(snapshot)
+                window = getattr(module, 'l2_window', None)     # which frames its fork will process (identity_stitch)
+                if callable(window) and isinstance(snapshots[member], dict):
+                    snapshots[member] = dict(snapshots[member], **(window(
+                        catch['skips'], pre[0].frame.timestamp_ms if pre else start, start, until) or {}))
         todo = dict(id=catch['skips'], video=True, source=items[0].source, names=list(items[0].names), chain=chain,
                     snapshots=snapshots,
                     start_ms=start, end_ms=until, from_ms=pre[0].frame.timestamp_ms if pre else start, until_ms=until,
@@ -814,11 +820,12 @@ class Pipeline:
                 else:
                     outputs = [await _call(leader.process, frame) for frame in frames]
                 for item, frame, output in zip(ready, frames, outputs):
-                    await self._commit(name, entry, frame, output, context, keep=keep)
+                    self._hand_on(await self._commit(name, entry, frame, output, context, keep=keep))
                     for member in item.names:
                         if member != name and member in forks:
-                            await self._commit(member, self.modules[member], frame,
-                                               await _call(forks[member].process, frame), context, keep=keep)
+                            self._hand_on(await self._commit(member, self.modules[member], frame,
+                                                             await _call(forks[member].process, frame), context,
+                                                             keep=keep))
                     self._release(item)
                 done += len(batch)
                 last = frames[-1]
@@ -826,7 +833,7 @@ class Pipeline:
             for member, fork in forks.items():
                 if callable(getattr(fork, 'finish', None)) and last is not None:
                     output = await _call(fork.finish)
-                    await self._commit(member, self.modules[member], last, output, context, keep=keep)
+                    self._hand_on(await self._commit(member, self.modules[member], last, output, context, keep=keep))
             todo['state'] = 'done'
             catch['done'] += 1
         except asyncio.CancelledError:
@@ -863,6 +870,12 @@ class Pipeline:
                 entry['todos'].remove(todo)
             if not self._closed:
                 self._start_catch_up(name)
+
+    def _hand_on(self, records):
+        """An L2 chain's committed records go to the application's hook too (a view shows them LATE, a report keeps
+        them), with the next frame's."""
+        if self._collected is not None and records:
+            self._collected += records
 
     async def _feed_fork(self, source, frame, output, context):
         """Route a result of an L2 chain to the chain's modules that read it (their forks); nothing else sees it."""
@@ -1940,6 +1953,8 @@ class Pipeline:
             if signals:
                 records += [record for record in
                             await self._ingest(signals, frame, entry['module'], name) if record]
+        if records and getattr(entry['module'], 'revises_who', False):
+            records += await self._revise_who(name, entry, frame, records)
         newest = max((record.get('timestamp_ms', frame.timestamp_ms) for record in records),
                      default=frame.timestamp_ms if derived else None)
         if newest is not None:
@@ -1969,6 +1984,84 @@ class Pipeline:
                 entry['gap_out'] = False
             records += await self.feed(item.input, derived_frame, gap=gap, context=context)
         return records
+
+    async def _revise_who(self, name, entry, frame, records):
+        """A binding module (``revises_who``) committed who a track was, learned late (``by: stitch``,
+        :mod:`gamst.providers.identity_stitch`): each stored event of the modules that read it, on that track and in
+        that time, gets an ``event.revision`` with the new ``who`` (``who_before``: what it was; ``reason:
+        identity_stitch``), committed now: a late correction (``correction: true``) that leaves the event's own record as
+        it was. Who an event is is what a reader resolves from the bindings (the module's ``who_now``), so a revision
+        never says other than the bindings do; when a later binding of the track changes that for a revised event, it is
+        revised again (``reason: identity_rebound``). A revision that would change nothing is not made. Returns the
+        revision records (they are not fed to other modules)."""
+        from .counting import MAX_SCAN, REVISION
+        found = [event for record in records
+                 for event in (((record.get('observation') or {}).get('value') or {}).get('events') or ())
+                 if isinstance(event, dict) and event.get('event') in ('person.bound', 'person.unbound')
+                 and isinstance(event.get('track_id'), str)]
+        stitched = [event for event in found if event['event'] == 'person.bound' and event.get('by') == 'stitch'
+                    and event.get('who') not in (None, '', 'unknown')]
+        revised = entry.setdefault('who_revised', {})      # event_id -> (who, event, reader capability)
+        by_track = entry.setdefault('who_revised_tracks', {})
+        touched = {event['track_id'] for event in found} & set(by_track)
+        if not stitched and not touched:
+            return []
+        now = getattr(entry['module'], 'who_now', None)
+        readers = [(other, item) for other, item in self.modules.items() if other != name and item['spec'] is not None
+                   and any(source == name for source, _ in item['links'])]
+        out = []
+        for reader, item in readers:
+            capability, candidates = item['spec'].id, {}
+            for binding in stitched:
+                low, high = binding['start_ms'], binding.get('until_ms', binding['end_ms'])
+                rows = self.human.store.query(frame.subject_id, low, high + REVISE_SLACK_MS, 'observation.signal',
+                                              limit=MAX_SCAN, registered_only=True, capability_id=capability)
+                for row in rows:
+                    for event in (row['observation'].get('value') or {}).get('events') or ():
+                        if isinstance(event, dict) and isinstance(event.get('event_id'), str) and \
+                                event.get('event') != REVISION and event.get('track_id') == binding['track_id'] and \
+                                type(event.get('end_ms')) in (int, float) and low <= event['end_ms'] <= high:
+                            candidates.setdefault(event['event_id'], (event, binding))
+            for track in touched:
+                for event_id in by_track[track]:
+                    was, event, cap = revised[event_id]
+                    if cap == capability:
+                        candidates.setdefault(event_id, (event, None))
+            changes = []
+            for event_id, (event, binding) in candidates.items():
+                at = now(event['track_id'], event['end_ms']) if callable(now) else None
+                who, person = at if at is not None else (event.get('who') or 'unknown', event.get('person_id'))
+                if binding is not None and at is None:
+                    who, person = binding['who'], binding.get('person_id')
+                before = revised[event_id][0] if event_id in revised else event.get('who') or 'unknown'
+                if who == before:
+                    continue
+                revised[event_id] = (who, event, capability)
+                by_track.setdefault(event['track_id'], set()).add(event_id)
+                source = binding or {}
+                changes.append(dict(
+                    event=REVISION, revises=event_id, state=event.get('state') if event.get('state') in (
+                        'provisional', 'final', 'uncertain') else 'final',
+                    who=who, who_before=before, **({'person_id': person} if person else {}),
+                    reason='identity_stitch' if binding is not None else 'identity_rebound',
+                    **({'basis': f"face of {source['stitched_from']}"} if source.get('stitched_from') else {}),
+                    track_id=event['track_id'], start_ms=event.get('start_ms', event['end_ms']), end_ms=event['end_ms'],
+                    **({'label': event['label']} if 'label' in event else {}), correction=True,
+                    decided_by='identity_stitch'))
+            if not changes:
+                continue
+            latest = self.human.store.query(frame.subject_id, None, None, 'observation.signal', limit=1,
+                                            registered_only=True, capability_id=capability)
+            base = (latest[0]['observation'].get('value') or {}) if latest else {}
+            value = {key: base[key] for key in ('count', 'status', 'reference_id', 'reference_revision', 'who', 'count_all')
+                     if key in base}
+            value.setdefault('count', 0)
+            value.setdefault('status', 'watching')
+            sensor = frame.sensor or SensorMetadata(source_id=self.name, sensor_id=reader, sequence=0)
+            out.append(await self.human.push_observation(capability, dict(value, events=changes), sensor=sensor,
+                                                         subject_id=frame.subject_id, timestamp_ms=frame.timestamp_ms))
+            entry['who_revisions'] = entry.get('who_revisions', 0) + len(changes)
+        return out
 
     async def _ingest(self, signals, frame, module, name):
         """Commit plugin signals; returns the committed records (same path as registered plugins)."""
