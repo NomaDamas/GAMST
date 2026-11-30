@@ -33,9 +33,15 @@ class SharedValidation(Files, unittest.TestCase):
 
     def test_a_complete_request_passes_and_a_camera_or_microphone_is_not_asked_about(self):
         """Owner, 2026-11-28: installing GAMST is the consent; only a paid hosted call waits (a cost notice)."""
-        self.assertEqual(validate_request(self.shotgun()), dict(ok=True, missing=[], before_run=[]))
+        checked = validate_request(self.shotgun())
+        self.assertEqual({key: checked[key] for key in ('ok', 'missing', 'before_run')}, dict(ok=True, missing=[],
+                                                                                           before_run=[]))
+        # what the run resolves by itself is said too (gamst/recipes/choices.py): a file, post: each lane binds
+        self.assertEqual({item['choice']: item['chose'] for item in checked['resolved']}['identity'], 'lanes')
         camera = validate_request(self.shotgun(inputs=dict(camera=0), timing='realtime'))
-        self.assertEqual(camera, dict(ok=True, missing=[], before_run=[]))
+        self.assertEqual({key: camera[key] for key in ('ok', 'missing', 'before_run')}, dict(ok=True, missing=[],
+                                                                                         before_run=[]))
+        self.assertEqual({item['choice']: item['chose'] for item in camera['resolved']}['identity'], 'upstream')
         self.assertEqual(validate_request(self.shotgun(inputs=dict(camera=0), timing='realtime',
                                                        consent=dict(capture=True)))['before_run'], [])   # still accepted
         words = validate_request(dict(inputs=dict(microphone=True), what=dict(words=['뽀또'])))
@@ -51,6 +57,9 @@ class SharedValidation(Files, unittest.TestCase):
         self.assertTrue(validate_request(request)['ok'])        # enrolling and the check come with compose
         self.assertIn('--out', compose(request)['missing'][0])
         self.assertEqual(list(self.folder.glob('*.person.json')), [])
+
+
+READY_POST = '준비됐습니다 (누구인지 레인마다 · 자동: post 측정이 더 정확): 시작을 누르세요 (Enter).'
 
 
 class SetupModel(Files, unittest.TestCase):
@@ -89,7 +98,7 @@ class SetupModel(Files, unittest.TestCase):
         self.assertEqual(setup.request()['who']['consent'], INSTALL_CONSENT)
         setup.enroll(wait=True)
         self.assertEqual(self.enrolled_keys[0][2], 'GAMST 설치·사용자 동의')     # the record the reference keeps
-        self.assertEqual(setup.state(), (True, '준비됐습니다: 시작을 누르세요 (Enter).'))
+        self.assertEqual(setup.state(), (True, READY_POST))
         self.assertEqual(setup.request()['who'], dict(name='감스트', person=str(self.folder / 'enrolled.person.json')))
         text, _ = setup.photo_line()
         self.assertIn('사진 1장', text)
@@ -132,7 +141,7 @@ class SetupModel(Files, unittest.TestCase):
         self.assertIsNone(setup.save_clip())
         self.assertEqual(setup.examples, [dict(file=str(self.folder / 'b.mp4'), start_s=.5, end_s=1., at=[.25, .6])])
         self.assertEqual(setup.mark, dict(start=None, end=None, at=None))
-        self.assertEqual(setup.state(), (True, '준비됐습니다: 시작을 누르세요 (Enter).'))
+        self.assertEqual(setup.state(), (True, READY_POST))
         self.assertEqual(setup.request()['what'], dict(movement=dict(examples=setup.examples)))
 
     def test_words_mode_timing_and_the_cost_notice(self):

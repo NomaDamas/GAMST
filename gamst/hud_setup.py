@@ -346,7 +346,9 @@ class Setup:
             return False, '사진 검사를 기다립니다.'
         if checked['before_run']:
             return False, korean(checked['before_run'][0])
-        return True, '준비됐습니다: 시작을 누르세요 (Enter).'
+        from .recipes.choices import hud_line
+        chosen = hud_line(checked.get('resolved'))     # what the run resolves by itself (gamst/recipes/choices.py)
+        return True, '준비됐습니다' + (f' ({chosen[0]})' if chosen else '') + ': 시작을 누르세요 (Enter).'
 
     def photo_line(self):
         """``(text, colour)``: the photo count and the person check (faces agree, one person per photo)."""
