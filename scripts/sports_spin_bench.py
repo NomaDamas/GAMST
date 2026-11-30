@@ -6,8 +6,8 @@
 FS-Jump3D films each jump with 12 synchronised 60 fps cameras and gives its markerless motion capture (Theia3D, the
 same frames, millimetres, z up). The truth comes from the capture, not from a label:
 
-- in the air: both heels more than ``--lift-mm`` above the clip's floor (the 5th percentile of the lower heel), the
-  longest such run of the clip;
+- in the air: around the highest pelvis position, every heel and toe more than ``--lift-mm`` above the lowest foot
+  within a second of it (the capture's floor drifts across the rink);
 - turns in the air: the pelvis line (left ASIS minus right ASIS) projected on the floor, its angle unwrapped from
   take-off to landing, divided by 360 degrees (an Axel shows its extra half turn).
 
@@ -41,25 +41,34 @@ def trajectory(markers, name, frames):
 
 
 def capture_truth(path, lift_mm):
-    """(take-off frame, landing frame, turns in the air) of one jump, from its capture; None when no flight is seen."""
+    """(take-off frame, landing frame, turns in the air) of one jump, from its capture; None when no flight is seen.
+
+    The capture's floor height drifts by up to 0.2 m across the rink, so the flight is found around the highest pelvis
+    position: the frames on both sides of it while every heel and toe marker is more than ``lift_mm`` above the lowest
+    foot within one second of that peak."""
     data = json.loads(Path(path).read_text())
     frames = data['Timebase']['Range']['End'] - data['Timebase']['Range']['Start'] + 1
     left, right = (trajectory(data['Markers'], name, frames) for name in ('L_ASIS', 'R_ASIS'))
-    heels = [trajectory(data['Markers'], name, frames) for name in ('L_HEEL', 'R_HEEL')]
-    low = [min(h[i][2] for h in heels) if all(h[i] for h in heels) else None for i in range(frames)]
-    known = sorted(value for value in low if value is not None)
-    if not known:
+    pelvis = trajectory(data['Markers'], 'C_HIP', frames)
+    feet = [trajectory(data['Markers'], name, frames) for name in ('L_HEEL', 'R_HEEL', 'L_Toe', 'R_Toe')]
+    low = [min(f[i][2] for f in feet) if all(f[i] for f in feet) else None for i in range(frames)]
+    heights = [(p[2], i) for i, p in enumerate(pelvis) if p]
+    if not heights:
         return None
-    floor = known[len(known) // 20]
-    air = [value is not None and value > floor + lift_mm for value in low]
-    best, start = (0, 0), None
-    for i, up in enumerate(air + [False]):
-        if up and start is None:
-            start = i
-        elif not up and start is not None:
-            if i - start > best[1] - best[0]:
-                best = (start, i)
-            start = None
+    peak = max(heights)[1]
+    near = sorted(v for v in low[max(0, peak - 60):peak + 61] if v is not None)
+    if not near:
+        return None
+    floor = near[len(near) // 10]
+    up = lambda i: 0 <= i < frames and low[i] is not None and low[i] > floor + lift_mm
+    if not up(peak):
+        return None
+    first, last = peak, peak
+    while up(first - 1):
+        first -= 1
+    while up(last + 1):
+        last += 1
+    best = (first, last)
     if best[1] - best[0] < 6:       # under 0.1 s at 60 Hz: not a jump
         return None
     angle, total, previous = None, 0., None
