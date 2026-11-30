@@ -38,7 +38,7 @@ COCO_WHOLEBODY_BODY = dict(left_shoulder=5, right_shoulder=6, left_elbow=7, righ
                            right_wrist=10, left_hip=11, right_hip=12, left_knee=13, right_knee=14,
                            left_ankle=15, right_ankle=16)
 MIN_VISIBILITY = .3     # rtmlib's keypoint threshold (``format_result``, ``draw_skeleton``)
-DEVICES = ('cpu', 'coreml')
+DEVICES = ('cpu', 'coreml', 'cuda', 'auto')    # auto: CUDA, else CoreML, else CPU (what onnxruntime offers here)
 COMPUTE_UNITS = ('ALL', 'CPUAndGPU', 'CPUOnly', 'CPUAndNeuralEngine')
 # One call of the worker: at most MAX_FRAMES consecutive frames and MAX_POSES people in each (the private payload
 # carries their joints together); the pose model runs on at most MAX_CROPS crops per session call.
@@ -149,11 +149,30 @@ class RTMWModels:
         import numpy as np
         import onnxruntime as ort
         from rtmlib import RTMPose, YOLOX
+        if device == 'auto':        # gamst.accel's rule for an ONNX model: the fastest provider this runtime has
+            available = ort.get_available_providers()
+            device = 'cuda' if 'CUDAExecutionProvider' in available else \
+                'coreml' if 'CoreMLExecutionProvider' in available else 'cpu'
+        self.device = device
         self._fixed = {}
         self.detector = YOLOX(str(det_path), model_input_size=(640, 640), backend='onnxruntime', device='cpu')
         if det_score is not None:
             self.detector.score_thr = float(det_score)
         self.pose = RTMPose(str(path), model_input_size=tuple(input_size), backend='onnxruntime', device='cpu')
+        if device == 'cuda':
+            # onnxruntime-gpu's CUDA provider; one session per fixed batch size, as on CoreML, so a batch never
+            # re-plans the graph
+            cuda = [('CUDAExecutionProvider', {'cudnn_conv_algo_search': 'HEURISTIC'}), 'CPUExecutionProvider']
+            self.detector.session = ort.InferenceSession(str(det_path), providers=cuda)
+            self.pose.session = ort.InferenceSession(str(path), providers=cuda)
+            for size in sorted(set(fixed_batches), reverse=True):
+                options = ort.SessionOptions()
+                options.add_free_dimension_override_by_name('batch', int(size))
+                self._fixed[int(size)] = ort.InferenceSession(str(path), options, providers=cuda)
+            height, width = self.pose.model_input_size[1], self.pose.model_input_size[0]
+            name = self.pose.session.get_inputs()[0].name
+            for size, session in [(1, self.pose.session), *self._fixed.items()]:
+                session.run(None, {name: np.zeros((size, 3, height, width), 'f4')})
         if device == 'coreml':
             cache = coreml_cache(path, cache_dir)
             clear_dead_coreml_temp()
