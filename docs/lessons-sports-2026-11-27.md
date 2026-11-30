@@ -93,3 +93,21 @@ Keep adding to this file. Each lesson says what happened, the evidence, and what
     dot files.
 29. **`pkill -f NAME` over ssh kills the ssh command itself** (its command line contains NAME), again (lesson of
     `pgrep -f`). Now: stop runs from a script file on the VM.
+
+## Swing and jump benchmarks (2026-12-01)
+
+30. **A long run's Store keeps only its newest records.** The Store's default is 5,000 records and a pose run commits
+    several per frame, so the first scoring of the spin bench saw 10 of 132 jumps (4 matched) and the swing bench 18
+    of 26 matches; the numbers looked like a weak recipe, not a cut. Now: runs that are scored raise `--max-records`,
+    the benches read every event from the headless log, and `count_video --log` draws from it. Compare the report's
+    `counts` with what was scored.
+31. **Check the truth before scoring against it.** The first FS-Jump3D truth gave 1.4 s of flight and no turns: the
+    capture's floor drifts 0.2 m across the rink, so a fixed floor height was wrong. Now: the flight is found around
+    the pelvis peak with a local floor, and the truth is checked for plausibility (doubles 1.8-2.3 turns, 0.4-0.55 s
+    in the air) before any run.
+32. **A Spot VM stops mid-run, several times a day.** Three preemptions on 2026-11-30/12-01. Now: benches keep each
+    finished group or camera and skip it on the next start; the wait loop reports an unreachable VM; the VM is
+    restarted with a new address and the same script.
+33. **One camera is not a measurement of a view-dependent recipe.** body-rotation was right within half a turn on 87 %
+    of jumps from one camera and on 2 % from another of the same rink. Now: two or more views are measured and both
+    are reported.

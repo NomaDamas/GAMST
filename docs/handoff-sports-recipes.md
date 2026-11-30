@@ -3,7 +3,19 @@
 Worktree `.local-run/wt-sports`. Branched from Main at `e137433`, then rebased onto PR #373 (`feat/realtime-pose`,
 `278b8d4`) on the owner's OK (2026-11-28): the PR is stacked on #373 and is retargeted to Main when #373 merges.
 
-## 0d. State on 2026-12-01 — read first
+## 0e. State on 2026-12-01, later — read first
+
+- M4 swing (GolfDB, 40 swings after a two-swing demonstration): sota precision 0.96 / recall 0.63; ultralytics
+  0.64 / 0.18. M5 body-rotation (FS-Jump3D, 60 jumps against the capture): camera 7 within half a turn 0.87-0.88,
+  camera 1 0.00-0.02 (about twice the turns; cause open); 30-87 extra jump events. Measurements doc, M4 and M5.
+- Benches score from the run log (the Store keeps only its newest records; lesson 30); `--rescore` scores a run again.
+- Test videos: 63, one per run, rendered on the VM with `count_video` and kept local in
+  `.local-run/try-it/testbed/sports/videos/` (not uploaded; licences). One promo per recipe in `.../videos/promo/`,
+  waiting for the owner's choice of where it goes.
+- Still open: padel data (Zenodo refuses cloud addresses; not bypassed), SoccerNet BAS (waiting for HF approval and
+  the owner's `HF_TOKEN`), billiards (no labelled public data), camera 1 of body-rotation, extra jump events.
+
+## 0d. State on 2026-12-01
 
 - M3b done: player tracking on 15 SportsMOT val + 10 SoccerNet tracking clips, three stacks (measurements doc). Both
   sets came from public Hugging Face copies (no Codalab account, no NDA). team-field sota now uses ByteTrack.

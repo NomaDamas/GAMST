@@ -166,5 +166,5 @@
   "sports.form"
  ],
  "limits": "a practice swing and a real one look the same to the pose (the impact sound tells them apart when there is one); club or bat speed is not measured; tempo (backswing to downswing) is not computed yet",
- "measured": "not yet"
+ "measured": "2026-12-01, GolfDB 160x160 clips, 8 golfer-view groups x 5 swings after a two-swing demonstration, GCP T4, post, silent (impact not scored): sota (RTMW-l) counted 26 of 40, 25 right (precision 0.96, recall 0.63); ultralytics (YOLO26-pose) 11, 7 right (0.64 / 0.18). docs/measurements/sports-2026-11-28.md (M4)"
 }

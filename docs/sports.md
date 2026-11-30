@@ -156,6 +156,11 @@ Deep-EIoU), GolfDB (CC BY-NC).
 | M1 racket | TrackNet tennis (hit/bounce per frame), OpenTTGames one test video (CC BY-NC-SA, bounce/net events), Shuttlecock Trajectory one match | ball F1 at 4 px, hit and bounce precision/recall, time error (ms), rally length, ms per frame, real-time factor | 3 stacks × realtime/post |
 | M2 body | RepCount-A part (rep start/end), the owner's shotgun clip | count error, time error per occurrence | sota (RTMW) vs ultralytics (YOLO26-pose) |
 | M3 team | SportsMOT sample (CC BY-NC 4.0), then SoccerNet (NDA) | HOTA, possession and estimated-pass precision/recall on 1-2 hand-counted minutes | 3 stacks |
+| M4 swing | GolfDB, 8 golfer-view groups × 5 swings (CC BY-NC 4.0) | counted / right swings, precision / recall, end error | sota vs ultralytics |
+| M5 rotation | FS-Jump3D skater A, 60 jumps, cameras 1 and 7 (CC BY-NC-SA 4.0), truth from its motion capture | turns error, share within half a turn, extra jumps | sota vs ultralytics |
+
+Done: M1, M2, M3 (MOTA / IDF1; HOTA and possession / pass scoring not yet), M4, M5; results in
+docs/measurements/sports-2026-11-28.md and each recipe's `measured`.
 
 Realtime numbers are measured on the owner's Mac only (realtime depends on the device); post numbers may run on GCP.
 Downloads (weights, dataset parts) are listed with file name, source and size and approved before they happen.

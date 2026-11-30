@@ -69,4 +69,6 @@ Over MCP: `count_events` with capability `sports.contacts` (event `contact.hit`,
 - A sound alone is not a hit; a ball the model does not see is not counted. Say so when the ball was lost often
   (`ball.lost` events).
 - Ball speed is in image units per second, not km/h.
-- These recipes are not yet measured on real footage (`measured` in each recipe file). Say that with any number.
+- Each recipe file's `measured` says what was measured on public footage and how well (racket-rally, team-field,
+  body-reps, swing, body-rotation; docs/measurements/sports-2026-11-28.md); billiards is not measured. Give a number
+  with its dataset and camera, never as a general accuracy.

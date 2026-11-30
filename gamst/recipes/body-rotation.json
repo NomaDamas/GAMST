@@ -95,5 +95,5 @@
   "sports.spin"
  ],
  "limits": "experimental: checked on synthetic joints only; the direction of a turn is not told from 2D joints; a turn seen from above or a somersault (about a horizontal axis) is not counted",
- "measured": "not yet"
+ "measured": "2026-12-01, FS-Jump3D skater A, 60 single jumps against the motion capture's pelvis turn in the air, GCP T4, post: camera 7 within half a turn 0.87 (sota) / 0.88 (ultralytics), mean error 0.3 turn; camera 1 about twice the turns (0.02 / 0.00, cause not established); every jump found plus 30-87 extra spin.jump events between jumps. docs/measurements/sports-2026-11-28.md (M5)"
 }
