@@ -419,6 +419,11 @@ class RTMWPosePlugin(PerceptionPlugin):
             outputs.append(committed(frame, poses, tracks, self.name, self.version, self.tracker_name, self.joints))
         return outputs
 
+    def ready_ms(self):
+        """The newest frame the upstream lane has written (its boxes are there), or None without one: this lane is behind
+        only by what it could already process (``Pipeline._lagging``)."""
+        return self.tracks.newest if self.tracks is not None else None
+
     def _crop_box(self, entry):
         """The crop of an upstream box: a detection's box as it is (as the detector's own path crops it); a box the
         tracker moved between detections grown by ``MOVED_BOX_SCALE`` about its centre, as the detector's path grows the

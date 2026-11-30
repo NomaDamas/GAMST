@@ -356,6 +356,14 @@ class UpstreamLanesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status['modules']['pose']['catch_up']['todos'], [])
         self.assertTrue(events and not any(event.get('correction') for event in events))
 
+    async def test_waiting_for_the_upstream_lane_is_no_backlog_of_the_pose_lane(self):
+        # the upstream lane is slow for a while (not cut: its lag bound is far), the pose lane is fast: the pose lane is
+        # behind its input but not behind what it could process, so no L2 interval is cut for it
+        status, events, _, _, _ = await self.run_lanes((), tracks_slowdown=dict(ms=40, spans_s=[[.5, 1.5]]))
+        self.assertEqual(status['modules']['pose']['catch_up']['skips'], 0)
+        self.assertGreater(status['modules']['person_tracks']['state']['table']['wait_ms'], 300)   # the pose lane waited for it
+        self.assertTrue(events and not any(event.get('correction') for event in events))
+
     async def test_a_moment_s_stall_starts_no_l2_when_a_real_backlog_is_asked_for(self):
         stall = range(30, 36)      # 6 x 50 ms of work: about 0.2 s behind, then it catches up
         status, _, _, _, _ = await self.run_lanes(stall, pose_catch=dict(lag_ms=150, max_lookback_ms=150, tail_ms=150,

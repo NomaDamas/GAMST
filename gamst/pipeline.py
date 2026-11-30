@@ -578,6 +578,12 @@ class Pipeline:
             if lane.get('backlog') != 'spill' or entry['paused'] or self._paced and not self._keeping_up:
                 return False    # timing post, or the input ended: what waits is worked off by the lane, nothing is late
             newest = self.inputs.get(head.source, {}).get('last_ms')
+            ready = getattr(entry['module'], 'ready_ms', None)
+            if callable(ready) and newest is not None:
+                # a lane that reads another lane's per-frame output (the pose lane, the upstream person tracks) is behind
+                # only by what it could already process: waiting for that lane is not a backlog an L2 worker could take
+                given = ready()
+                newest = newest if given is None else min(newest, given)
             if newest is None:
                 return False
             lag = newest - head.frame.timestamp_ms
