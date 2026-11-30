@@ -44,7 +44,7 @@ MIN_VISIBILITY = .3     # rtmlib's keypoint threshold (``format_result``, ``draw
 # and 26 of 28 open hands and drops 27 of 43 crops with no hand in view. Body joints keep 0.3: rtmlib's gate is on the
 # raw score too, and below 1 clipping changes nothing.
 HAND_MIN_RAW_SCORE = 3.
-MOVED_BOX_SCALE = 1.25  # an upstream box moved by the tracker (not detected on this frame): grown as track_box grows one
+UPSTREAM_BOX_SCALE = 1.25   # an upstream box's crop, every frame: grown as track_box grows the box around keypoints
 RAW_LIMIT = 100.        # the private payload's bound (``private_payload.CONTRACTS``); raw scores measured are below 12
 DEVICES = ('cpu', 'coreml')
 COMPUTE_UNITS = ('ALL', 'CPUAndGPU', 'CPUOnly', 'CPUAndNeuralEngine')
@@ -425,15 +425,14 @@ class RTMWPosePlugin(PerceptionPlugin):
         return self.tracks.newest if self.tracks is not None else None
 
     def _crop_box(self, entry):
-        """The crop of an upstream box: a detection's box as it is (as the detector's own path crops it); a box the
-        tracker moved between detections grown by ``MOVED_BOX_SCALE`` about its centre, as the detector's path grows the
-        box around the last keypoints between detections (``track_box``), so a limb that moves out of it stays in view.
-        The same entry gives the same crop in every lane."""
+        """The crop of an upstream box: grown by ``UPSTREAM_BOX_SCALE`` about its centre, on every frame alike (a detected
+        box and one the tracker moved), as the detector's own path grew the box around the last keypoints between
+        detections (``track_box``), so a limb that moves out of the box stays in view. One scale for every frame: a crop
+        that changed size at each detection made the joints jump every 0.5 s (lesson 145). The same entry gives the same
+        crop in every lane."""
         box = entry['box']
-        if entry.get('detected', True):
-            return box
         cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
-        half_w, half_h = (box[2] - box[0]) * MOVED_BOX_SCALE / 2, (box[3] - box[1]) * MOVED_BOX_SCALE / 2
+        half_w, half_h = (box[2] - box[0]) * UPSTREAM_BOX_SCALE / 2, (box[3] - box[1]) * UPSTREAM_BOX_SCALE / 2
         return (max(0., cx - half_w), max(0., cy - half_h), min(1., cx + half_w), min(1., cy + half_h))
 
     async def _upstream_batch(self, frames):
@@ -446,6 +445,8 @@ class RTMWPosePlugin(PerceptionPlugin):
             if len(poses) != len(items):
                 raise ValueError(f'rtmw.pose answered {len(poses)} poses for {len(items)} boxes')
             for pose, entry in zip(poses, items):
+                x0, y0, x1, y1 = entry['box']       # the person's box (the upstream one), not the grown crop
+                pose['bbox'] = dict(x=x0, y=y0, width=x1 - x0, height=y1 - y0)
                 who, person = self.tracks.who(entry['track_id'], frame.timestamp_ms) if entry['track_id'] else (None, None)
                 pose.update(track_id=entry['track_id'], track_scope='run', association_quality='upstream'
                             if entry['track_id'] else 'uncertain', upstream_detected=bool(entry.get('detected')))

@@ -348,7 +348,9 @@ class UpstreamLanesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({resolve(event, intervals) for event in events}, {'P'})  # and the same person
         self.assertFalse([event for event in bindings if event.get('by') in ('handover', 'l2', 'stitch')])
         crops = {tuple(box) for item in (remote, *remote.forks) for frame in item.boxes for box in frame}
-        self.assertEqual(crops, {tuple(round(value, 6) for value in BOX)})        # every lane cropped the upstream box
+        from gamst.providers.rtmw_pose import RTMWPosePlugin
+        crop = RTMWPosePlugin._crop_box(None, dict(box=tuple(round(value, 6) for value in BOX)))
+        self.assertEqual(crops, {crop})        # every lane cropped the upstream box, the same way
 
     async def test_no_l2_while_the_pose_lane_keeps_up(self):
         status, events, _, _, _ = await self.run_lanes(())
