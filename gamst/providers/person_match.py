@@ -280,8 +280,9 @@ def _verify(path, expected):
 
 
 def onnx_session(path, *, device='cpu', compute_units='ALL', cache_dir=None, providers=None, free_size=1):
-    """ONNX Runtime session on the CPU, or on Apple's CoreML execution provider (``device='coreml'``: ML Program format,
-    ``compute_units`` ALL / CPUAndGPU / CPUAndNeuralEngine). ``cache_dir`` keeps CoreML's compiled model there
+    """ONNX Runtime session on the CPU, on Apple's CoreML execution provider (``device='coreml'``: ML Program format,
+    ``compute_units`` ALL / CPUAndGPU / CPUAndNeuralEngine) or on the CUDA execution provider (``device='cuda'``,
+    ``onnxruntime-gpu``; refused if CUDA does not take the session). ``cache_dir`` keeps CoreML's compiled model there
     (``ModelCacheDirectory``) instead of a new temporary folder per session. Free input dimensions are fixed to
     ``free_size`` (one crop per call; a detector's free height and width: its input size)."""
     import onnxruntime
@@ -291,8 +292,8 @@ def onnx_session(path, *, device='cpu', compute_units='ALL', cache_dir=None, pro
             Path(cache_dir).mkdir(parents=True, exist_ok=True)
             options['ModelCacheDirectory'] = str(cache_dir)
         providers = [('CoreMLExecutionProvider', options), 'CPUExecutionProvider']
-    elif device not in ('cpu', 'coreml'):
-        raise ValueError("device is 'cpu' or 'coreml'")
+    elif device not in ('cpu', 'coreml', 'cuda'):
+        raise ValueError("device is 'cpu', 'coreml' or 'cuda'")
     options = onnxruntime.SessionOptions()
     probe = onnxruntime.InferenceSession(str(path), providers=['CPUExecutionProvider'])
     for item in probe.get_inputs():     # one crop per call: a fixed batch, which CoreML compiles whole
@@ -300,6 +301,9 @@ def onnx_session(path, *, device='cpu', compute_units='ALL', cache_dir=None, pro
             if isinstance(dimension, str):
                 options.add_free_dimension_override_by_name(dimension, free_size)
     del probe
+    if providers is None and device == 'cuda':
+        from .rtmw_pose import cuda_session
+        return cuda_session(path, options)
     return onnxruntime.InferenceSession(str(path), options, providers=providers or ['CPUExecutionProvider'])
 
 
