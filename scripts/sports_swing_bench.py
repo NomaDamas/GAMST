@@ -122,7 +122,9 @@ def one(group, items, args, extra):
             error, i = min(options)
             used.add(i)
             errors.append(round(ends[i] - swing['finish'], 3))
-    return dict(group=group, demo=[demo['id'] for demo in demos], tests=[item['id'] for item in tests], true=len(truth), counted=len(ends),
+    saved = json.loads(example.read_text())
+    return dict(group=group, demo=[demo['id'] for demo in demos], enter=saved.get('enter'),
+                demo_distance=saved.get('threshold_evidence', {}).get('positive_leave_one_out'), tests=[item['id'] for item in tests], true=len(truth), counted=len(ends),
                 matched=len(used), end_minus_finish_s=errors, exit_code=code, wall_s=round(wall, 1),
                 run_s=report.get('run_s'), seconds=round(starts[-1][0] + probe(clips / f"{tests[-1]['id']}.mp4")[1]
                                                          / starts[-1][1], 1), complete=report.get('complete'))
