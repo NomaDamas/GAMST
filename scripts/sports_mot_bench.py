@@ -1,4 +1,5 @@
-"""Score the player tracks of ``team-field`` against a MOT-format ground truth (SportsMOT), docs/sports.md section 9.
+"""Score the player tracks of ``team-field`` against a MOT-format ground truth (SportsMOT, or SoccerNet tracking with
+its ball tracklets left out), docs/sports.md section 9.
 
     python scripts/sports_mot_bench.py --seq SportsMOT/dataset/train/v_xxx --sport football --stack sota \\
         --timing post --out runs/mot-xxx-sota-post [-- extra gamst recipe run options]
@@ -27,6 +28,18 @@ def seqinfo(seq):
     parser.read(Path(seq) / 'seqinfo.ini')
     info = parser['Sequence']
     return float(info['frameRate']), int(info['imWidth']), int(info['imHeight']), int(info['seqLength']), info['imExt']
+
+
+def not_people(seq):
+    """Track IDs that are not people: SoccerNet tracking's ``gameinfo.ini`` names each tracklet (``ball;1`` is the
+    ball, scored by racket/ball recipes, not by the players module). SportsMOT has people only."""
+    path = Path(seq) / 'gameinfo.ini'
+    if not path.exists():
+        return set()
+    parser = configparser.ConfigParser()
+    parser.read(path)
+    return {int(key.split('_')[1]) for key, value in parser['Sequence'].items()
+            if key.lower().startswith('trackletid_') and value.strip().lower().startswith('ball')}
 
 
 def make_clip(seq, fps, ext, out):
@@ -92,10 +105,11 @@ def main(argv=None):
     if not hasattr(np, 'asfarray'):     # py-motmetrics 1.4 calls np.asfarray, removed in NumPy 2
         np.asfarray = lambda value, dtype=float: np.asarray(value, dtype=dtype)
     import motmetrics as mm
-    truth = {}
+    truth, skipped = {}, not_people(args.seq)
     for line in (Path(args.seq) / 'gt' / 'gt.txt').read_text().splitlines():
         frame, track, x, y, w, h = (float(v) for v in line.split(',')[:6])
-        truth.setdefault(int(frame), []).append((int(track), [x, y, w, h]))
+        if int(track) not in skipped:
+            truth.setdefault(int(frame), []).append((int(track), [x, y, w, h]))
     predicted, numbers = {}, {}     # py-motmetrics wants numeric IDs: each GAMST track ID gets one
     for record in tracks(out / 'run.db'):
         frame = round((record['timestamp_ms'] - start_ms) * fps / 1000) + 1
@@ -118,7 +132,7 @@ def main(argv=None):
                                                                 'num_frames', 'mostly_tracked', 'mostly_lost'],
                                           name='run')
     row = {key: (None if value != value else round(float(value), 4)) for key, value in summary.loc['run'].items()}
-    metrics = dict(dataset='sportsmot', seq=Path(args.seq).name, sport=args.sport, stack=args.stack, timing=args.timing,
+    metrics = dict(dataset='soccernet-tracking' if (Path(args.seq) / 'gameinfo.ini').exists() else 'sportsmot', seq=Path(args.seq).name, sport=args.sport, stack=args.stack, timing=args.timing,
                    frames=length, fps=fps, frames_with_tracks=len(predicted), exit_code=code,
                    wall_s=None if wall is None else round(wall, 1),
                    run_s=report.get('run_s'),
