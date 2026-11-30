@@ -293,7 +293,8 @@ def onnx_session(path, *, device='cpu', compute_units='ALL', cache_dir=None, pro
         providers = [('CoreMLExecutionProvider', options), 'CPUExecutionProvider']
     elif device not in ('cpu', 'coreml'):
         raise ValueError("device is 'cpu' or 'coreml'")
-    options = onnxruntime.SessionOptions()
+    from ..resources import session_options
+    options = session_options()      # the run's CPU budget (gamst/resources.py)
     probe = onnxruntime.InferenceSession(str(path), providers=['CPUExecutionProvider'])
     for item in probe.get_inputs():     # one crop per call: a fixed batch, which CoreML compiles whole
         for dimension in item.shape:

@@ -443,6 +443,9 @@ async def _embedded(embedder, crop):
     if embedder is None or crop is None:
         return None
     try:
+        if getattr(crop, 'pick', None):     # a person box's upper part (person_tracks): the worker picks its face
+            value = embedder.embed(crop.image, pick=crop.pick)
+            return await value if hasattr(value, '__await__') else value
         return await embed(embedder, crop)
     except ValueError:      # too small or unclear for the model
         return None

@@ -70,7 +70,7 @@ def _sha256(path):
 def check_config(config):
     """The worker's settings, refused before anything starts."""
     known = {'path', 'sha256', 'det_path', 'det_sha256', 'device', 'compute_units', 'det_every_ms', 'max_poses',
-             'det_score', 'input_size', 'max_crops', 'fixed_batches', 'cache_dir'}
+             'det_score', 'input_size', 'max_crops', 'fixed_batches', 'cache_dir', 'detector_only'}
     if set(config) - known or not {'path', 'sha256', 'det_path', 'det_sha256'} <= set(config):
         raise ValueError(f'rtmw.pose needs path, sha256, det_path, det_sha256; optional {sorted(known)}')
     if config.get('device', 'cpu') not in DEVICES or config.get('compute_units', 'CPUAndGPU') not in COMPUTE_UNITS:
@@ -159,34 +159,44 @@ class RTMWModels:
 
     def __init__(self, path, sha256, det_path, det_sha256, *, device='cpu', compute_units='CPUAndGPU', det_every_ms=0,
                  max_poses=4, det_score=None, input_size=(288, 384), max_crops=MAX_CROPS, fixed_batches=FIXED_BATCHES,
-                 cache_dir=None):
+                 cache_dir=None, detector_only=False):
+        """``detector_only``: the YOLOX person detector alone (:meth:`detect`), for the upstream person-track lane
+        (:mod:`gamst.providers.person_tracks`); the pose model is not loaded."""
         check_config(dict(path=path, sha256=sha256, det_path=det_path, det_sha256=det_sha256, device=device,
                           compute_units=compute_units, det_every_ms=det_every_ms, max_poses=max_poses,
                           max_crops=max_crops, fixed_batches=list(fixed_batches)))
-        for weights, expected in ((path, sha256), (det_path, det_sha256)):
+        for weights, expected in ((path, sha256), (det_path, det_sha256)) if not detector_only else ((det_path, det_sha256),):
             if not Path(weights).is_file() or _sha256(weights) != expected:
                 raise ValueError(f'{weights} is missing or does not match its pinned sha256')
         import numpy as np
         import onnxruntime as ort
         from rtmlib import RTMPose, YOLOX
-        self._fixed = {}
+        from ..resources import session_options
+        self._fixed, self.detector_only = {}, bool(detector_only)
         self.detector = YOLOX(str(det_path), model_input_size=(640, 640), backend='onnxruntime', device='cpu')
         if det_score is not None:
             self.detector.score_thr = float(det_score)
-        self.pose = RTMPose(str(path), model_input_size=tuple(input_size), backend='onnxruntime', device='cpu')
+        self.pose = None if detector_only else RTMPose(str(path), model_input_size=tuple(input_size),
+                                                       backend='onnxruntime', device='cpu')
         if device == 'coreml':
-            cache = coreml_cache(path, cache_dir)
+            cache = coreml_cache(det_path if detector_only else path, cache_dir)
             clear_dead_coreml_temp()
 
             def providers(sha, name, **extra):
                 return coreml_providers(compute_units, cache, sha, name, **extra)
-            self.detector.session = ort.InferenceSession(str(det_path), providers=providers(
+            self.detector.session = ort.InferenceSession(str(det_path), session_options(), providers=providers(
                 det_sha256, 'det-static', **DETECTOR_COREML))
-            self.pose.session = ort.InferenceSession(str(path), providers=providers(sha256, 'dynamic'))
+        if detector_only:
+            self.det_every_ms, self.max_poses, self.max_crops = int(det_every_ms), int(max_poses), int(max_crops)
+            self.version = f'yolox:{det_sha256[:16]}:{device}'
+            self.reset()
+            return
+        if device == 'coreml':
+            self.pose.session = ort.InferenceSession(str(path), session_options(), providers=providers(sha256, 'dynamic'))
             # A session whose batch size changes from call to call specializes again for every new size (about
             # 300 ms on CoreML); one session per fixed size never does. The session above takes what is left.
             for size in sorted(set(fixed_batches), reverse=True):
-                options = ort.SessionOptions()
+                options = session_options()
                 options.add_free_dimension_override_by_name('batch', int(size))
                 self._fixed[int(size)] = ort.InferenceSession(str(path), options, providers=providers(sha256, f'b{size}'))
             # The first call of a CoreML session specializes it (hundreds of ms): done here, not on the first frames.
@@ -260,21 +270,35 @@ class RTMWModels:
         batch /= self._std[None, :, None, None]
         return batch
 
-    def infer_batch(self, images, timestamps_ms):
+    def detect(self, image):
+        """The person detector alone on one BGR image: at most ``max_poses`` boxes (x0, y0, x1, y1 pixels), as
+        :meth:`infer_batch` takes them at a detection."""
+        return [list(map(float, box)) for box in self.detector(image)][:self.max_poses]
+
+    def infer_batch(self, images, timestamps_ms, boxes=None):
         """Consecutive frames of one stream -> one (boxes, keypoints, scores) per frame; the pose model runs once for
         all their crops. The detector runs where it is due; a frame where it is not due uses the box around the body
-        keypoints of the latest frame before the batch (``track_box``), or the detection of an earlier frame of it."""
+        keypoints of the latest frame before the batch (``track_box``), or the detection of an earlier frame of it.
+
+        ``boxes`` (one list of pixel boxes per frame): the crops are exactly these, the boxes of the upstream person-track
+        lane for that frame (:mod:`gamst.providers.person_tracks`); no detector and no tracking state here, so every
+        lane that is given a frame's boxes crops the same."""
         import numpy as np
-        boxes_of = []
-        for image, timestamp_ms in zip(images, timestamps_ms):
+        boxes_of, given = [], boxes is not None
+        if given:
+            if len(boxes) != len(images):
+                raise ValueError('rtmw.pose: one list of boxes per frame')
+            boxes_of = [[list(map(float, box)) for box in frame][:MAX_CROPS] for frame in boxes]
+        for image, timestamp_ms in zip(images, timestamps_ms) if not given else ():
             if self._due(timestamp_ms):
-                boxes = [list(map(float, box)) for box in self.detector(image)][:self.max_poses]
-                self._detected_ms, self._boxes = timestamp_ms, boxes or None
+                found = [list(map(float, box)) for box in self.detector(image)][:self.max_poses]
+                self._detected_ms, self._boxes = timestamp_ms, found or None
             boxes_of.append(list(self._boxes or ()))
         crops = [(index, box, *self._crop(images[index], box)) for index, boxes in enumerate(boxes_of) for box in boxes]
         found = [([], np.zeros((0, POINTS, 2), 'f4'), np.zeros((0, POINTS), 'f4')) for _ in images]
         if not crops:
-            self._boxes = None if self.det_every_ms else self._boxes
+            if not given:
+                self._boxes = None if self.det_every_ms else self._boxes
             return found
         name = self.pose.session.get_inputs()[0].name
         outputs = [], []
@@ -295,6 +319,8 @@ class RTMWModels:
         for index, items in per_frame.items():
             found[index] = ([box for box, _, _ in items], np.asarray([p for _, p, _ in items], 'f4'),
                             np.asarray([v for _, _, v in items], 'f4'))
+        if given:
+            return found
         if self.det_every_ms:     # the boxes of the next frames: around the last frame's body keypoints
             height, width = images[-1].shape[:2]
             last_boxes, last_points, last_scores = found[-1]
@@ -332,24 +358,33 @@ class RTMWPosePlugin(PerceptionPlugin):
     modalities = ('video',)
     owns_process = True
 
-    def __init__(self, remote, *, joints=None, tracker='ocsort', batch=1, opener=None, fork_settings=None):
+    def __init__(self, remote, *, joints=None, tracker='ocsort', batch=1, opener=None, fork_settings=None, tracks=None):
+        """``tracks``: the run's :class:`gamst.providers.person_tracks.TrackTable` (the upstream person-track lane):
+        each frame's crops are exactly its boxes, each pose keeps its ``track_id`` (and ``who`` as the upstream binding
+        knows it now); this module then neither detects nor tracks, in L1, in every L2 interval and in post alike."""
         if type(batch) is not int or not 1 <= batch <= MAX_FRAMES:
             raise ValueError(f'rtmw pose batch is 1..{MAX_FRAMES} frames')
         self.remote, self.joints, self.version = remote, joints, remote.model_id
         self.tracker, self.tracker_name, self.batch = create_tracker(tracker), tracker, batch
         self._opener, self._fork_settings, self.spare = opener, dict(fork_settings or {}), None
+        self.tracks = tracks
+        if tracks is not None:
+            self.version, self.tracker_name = f'{self.version}:upstream', 'upstream'
         if opener is None:
             self.fork = None
 
     async def fork(self):
         """Another worker of the same model (the same weights; ``fork_settings`` may place it on another compute
-        unit) with a fresh tracker: the one :meth:`prestart` opened, else a new one."""
+        unit) with a fresh tracker: the one :meth:`prestart` opened, else a new one. It runs at the budget's L2 priority
+        (``l2_nice``, gamst/resources.py)."""
+        from ..resources import l2_started
         if self.spare is not None:
             spare, self.spare = self.spare, None
             return spare
         remote = await self._opener(self._fork_settings)
-        return type(self)(remote, joints=self.joints, tracker=self.tracker_name, batch=self.batch, opener=self._opener,
-                          fork_settings=self._fork_settings)
+        l2_started(remote, 'l2 pose')
+        return type(self)(remote, joints=self.joints, tracker='ocsort' if self.tracks is not None else self.tracker_name,
+                          batch=self.batch, opener=self._opener, fork_settings=self._fork_settings, tracks=self.tracks)
 
     async def prestart(self):
         """Open the next fork now (an L2 worker that starts later does not wait for its model to load)."""
@@ -374,10 +409,36 @@ class RTMWPosePlugin(PerceptionPlugin):
 
     async def process_batch(self, frames):
         """Consecutive frames -> one output each, in order (the tracker follows them one by one)."""
+        if self.tracks is not None:
+            return await self._upstream_batch(frames)
         found = await self.remote.infer_batch([frame.data for frame in frames], [frame.timestamp_ms for frame in frames])
         outputs = []
         for frame, poses in zip(frames, found):
             tracks = associate(poses, self.tracker, frame)
+            outputs.append(committed(frame, poses, tracks, self.name, self.version, self.tracker_name, self.joints))
+        return outputs
+
+    async def _upstream_batch(self, frames):
+        """The upstream lane's boxes of each frame (waited for) -> the pose of each box, with its track."""
+        entries = [await self.tracks.get(frame.timestamp_ms) or () for frame in frames]
+        found = await self.remote.infer_batch([frame.data for frame in frames], [frame.timestamp_ms for frame in frames],
+                                              boxes=[[entry['box'] for entry in items] for items in entries])
+        outputs = []
+        for frame, items, poses in zip(frames, entries, found):
+            if len(poses) != len(items):
+                raise ValueError(f'rtmw.pose answered {len(poses)} poses for {len(items)} boxes')
+            for pose, entry in zip(poses, items):
+                who, person = self.tracks.who(entry['track_id'], frame.timestamp_ms) if entry['track_id'] else (None, None)
+                pose.update(track_id=entry['track_id'], track_scope='run', association_quality='upstream'
+                            if entry['track_id'] else 'uncertain', upstream_detected=bool(entry.get('detected')))
+                if who is not None:
+                    pose['who'] = who
+                if person is not None:
+                    pose['person_id'] = person
+            tracks = [dict(track_id=pose['track_id'], bbox=pose['bbox'], timestamp_ms=frame.timestamp_ms, visible=True,
+                           identity_verified=False, speaker_association='unavailable',
+                           association_quality=pose['association_quality'])
+                      for pose in poses if pose.get('track_id') and pose.get('bbox')]
             outputs.append(committed(frame, poses, tracks, self.name, self.version, self.tracker_name, self.joints))
         return outputs
 

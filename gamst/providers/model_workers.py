@@ -63,7 +63,8 @@ FIELDS = {
     'rtmw.pose': ('video', (OutputField('poses', 'array'), OutputField('model', 'string'),
                             OutputField('image_width', 'integer'), OutputField('image_height', 'integer'),
                             OutputField('frames', 'integer', required=False),
-                            OutputField('benchmark', 'object', required=False))),
+                            OutputField('benchmark', 'object', required=False),
+                            OutputField('boxes', 'array', required=False))),
     'active_speaker.lightasd': ('video', (OutputField('scores', 'array'),)),
 }
 PROFILES = frozenset(FIELDS)
@@ -126,12 +127,13 @@ def _numpy():
 
 
 class _Embedding(_Worker):
-    def __init__(self, embed):
-        self.embed = embed
+    def __init__(self, embed, *, picks=False):
+        self.embed, self.picks = embed, picks
 
     def query(self, frame, request):
+        pick = (request or {}).get('pick')
         try:
-            values = self.embed(frame)
+            values = self.embed(frame, pick) if self.picks else self.embed(frame)
         except ValueError:          # too short, silent or no face: no evidence, not a failure
             values = None
         return dict(usable=values is not None), _numpy().asarray([] if values is None else values, dtype='<f4')
@@ -244,6 +246,13 @@ class _RTMW(_Worker):
             measured = self.models.benchmark(images, detect=bool(request.get('detect')))
             return dict(poses=[], model=self.models.version, image_width=int(frame.data.shape[1]), image_height=rows,
                         benchmark=measured), np.zeros((0, joint_count, width_), dtype='<f4')
+        if request.get('detect'):      # the person detector alone, one frame: normalized boxes (person_tracks)
+            height, width = frame.data.shape[:2]
+            boxes = [[max(0., box[0] / width), max(0., box[1] / height), min(1., box[2] / width), min(1., box[3] / height)]
+                     for box in self.models.detect(frame.data)]
+            return dict(poses=[], model=self.models.version, image_width=int(width), image_height=int(height),
+                        boxes=[box for box in boxes if box[2] > box[0] and box[3] > box[1]]), \
+                np.zeros((0, joint_count, width_), dtype='<f4')
         count = request.get('frames', 1)
         times = request.get('timestamps_ms') or [request.get('timestamp_ms')]
         if type(count) is not int or not 1 <= count <= MAX_FRAMES or len(times) != count \
@@ -252,8 +261,15 @@ class _RTMW(_Worker):
         rows = frame.data.shape[0] // count
         images = [frame.data[index * rows:(index + 1) * rows] for index in range(count)]
         height, width = rows, frame.data.shape[1]
+        given = request.get('boxes')
+        if given is not None:          # the upstream track lane's boxes (normalized) -> this image's pixels
+            if not isinstance(given, list) or len(given) != count:
+                raise ValueError('rtmw.pose: boxes is one list of boxes per frame')
+            given = [[[float(box[0]) * width, float(box[1]) * height, float(box[2]) * width, float(box[3]) * height]
+                      for box in frame_boxes] for frame_boxes in given]
         public, joints = [], []
-        for index, (boxes, keypoints, scores) in enumerate(self.models.infer_batch(images, times)):
+        for index, (boxes, keypoints, scores) in enumerate(
+                self.models.infer_batch(images, times) if given is None else self.models.infer_batch(images, times, given)):
             for box, points, values in zip(boxes, keypoints, scores):
                 rows_ = np.zeros((joint_count, width_), dtype='<f4')     # x, y, visibility[, raw_score]
                 rows_[:, 0], rows_[:, 1], rows_[:, 2] = points[:, 0] / width, points[:, 1] / height, np.clip(values, 0., 1.)
@@ -298,7 +314,8 @@ def load(profile, config):
         if config.get('detector_path'):      # the face and its five points from a face detector (face_detect.py)
             from .face_detect import DetectedFaceEmbedder
             embedder = DetectedFaceEmbedder.from_local(config.pop('path'), **config)
-            return _Embedding(lambda frame: embedder.embed(frame.data))
+            # ``pick``: which face of the region is the track's (face_detect.PICKS; a box region: the upper part)
+            return _Embedding(lambda frame, pick=None: embedder.embed(frame.data, pick=pick), picks=True)
         from .person_match import LVFaceEmbedder
         embedder = LVFaceEmbedder.from_local(config.pop('path'), **config)
         return _Embedding(lambda frame: embedder.embed(frame.data))
@@ -376,9 +393,12 @@ class _Client:
     async def open(cls, python, profile, config, *, startup_timeout=600, inference_timeout=120):
         from ..private_payload import CONTRACTS
         from ..process_provider import ProcessProvider
+        from ..resources import worker_started
         worker = await ProcessProvider.open(python, profile, config, startup_timeout=startup_timeout,
                                             inference_timeout=inference_timeout, private=profile in CONTRACTS)
-        return cls(worker, profile, config)
+        client = cls(worker, profile, config)
+        worker_started(client, profile)      # the run's budget: its OS priority (gamst/resources.py)
+        return client
 
     def _frame(self, data, modality, *, sample_rate=None, timestamp_ms=0, sensor_id='input'):
         import numpy as np
@@ -391,9 +411,11 @@ class _Client:
 
 
 class RemoteEmbedder(_Client):
-    async def embed(self, data, sample_rate=None):
+    async def embed(self, data, sample_rate=None, *, pick=None):
+        """``pick``: for a face model with a detector, which face of the region is the one (face_detect.PICKS)."""
         modality = 'audio' if sample_rate else 'video'
-        result, private = await self.worker.query(self._frame(data, modality, sample_rate=sample_rate))
+        frame = self._frame(data, modality, sample_rate=sample_rate)
+        result, private = await (self.worker.query(frame, {'pick': pick}) if pick else self.worker.query(frame))
         if not result['usable']:
             raise ValueError('too short, silent or unclear for the embedding model')
         return private.take('embedding').tolist()
@@ -526,15 +548,29 @@ class RemoteRTMW(_Client):
             return replace(self._frame(images[0], 'video', timestamp_ms=timestamp_ms), data=tuple(images))
         return self._frame(np.concatenate(images), 'video', timestamp_ms=timestamp_ms)
 
-    async def infer_batch(self, images, timestamps_ms):
-        """Consecutive frames of one size -> one list of poses per frame (one worker call: the frames go stacked)."""
+    async def detect(self, image, timestamp_ms=0):
+        """The person detector alone (a ``detector_only`` worker, or any RTMW worker): normalized boxes
+        ``[(x0, y0, x1, y1)]`` of one frame, best first."""
+        import numpy as np
+        from ..crew.modules import bounded_image
+        image = np.ascontiguousarray(bounded_image(image))
+        result, private = await self.worker.query(self._frame(image, 'video', timestamp_ms=timestamp_ms), {'detect': True})
+        private.take('joints')
+        return [tuple(float(value) for value in box) for box in result.get('boxes') or ()]
+
+    async def infer_batch(self, images, timestamps_ms, boxes=None):
+        """Consecutive frames of one size -> one list of poses per frame (one worker call: the frames go stacked).
+        ``boxes``: one list of normalized ``(x0, y0, x1, y1)`` per frame, the crops (the upstream track lane's boxes;
+        the worker then neither detects nor tracks)."""
         import numpy as np
         from ..crew.modules import bounded_image
         from ..private_payload import CONTRACTS, landmarks
         images = [np.ascontiguousarray(bounded_image(image)) for image in images]
         frame = self._stacked(images, timestamps_ms[0])
-        result, private = await self.worker.query(
-            frame, {'frames': len(images), 'timestamps_ms': [int(ms) for ms in timestamps_ms]})
+        request = {'frames': len(images), 'timestamps_ms': [int(ms) for ms in timestamps_ms]}
+        if boxes is not None:
+            request['boxes'] = [[[round(float(value), 6) for value in box] for box in frame_boxes] for frame_boxes in boxes]
+        result, private = await self.worker.query(frame, request)
         joints = private.take('joints')
         columns = CONTRACTS[self.PROFILE].columns_for(joints.shape[2])    # raw_score when the worker sends it
         found = [[] for _ in images]

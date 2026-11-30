@@ -45,6 +45,7 @@ class TrackExemplar(ExemplarEvents):
             devices=('cpu',), license='Apache-2.0')
         self._options = dict(options)
         self._binding_events, self._forked, self._namespace = [], False, None
+        self._upstream_who = {}     # track -> (who, person id) the upstream lane gave with its last pose
         self.bindings = TrackBindings()
         self._first_seen, self._last_seen, self.duplicates = {}, {}, 0     # duplicate boxes of one body: not counted
 
@@ -79,6 +80,10 @@ class TrackExemplar(ExemplarEvents):
 
     def _track_name(self, pose, ts, index):
         track = pose.get('track_id') or f'frame:{ts}:{index}'
+        if pose.get('track_scope') == 'run' and pose.get('track_id'):
+            # a track of the upstream person-track lane: the same id in every lane (L1, each L2 interval, post)
+            self._upstream_who[track] = (pose.get('who'), pose.get('person_id'))
+            return track
         if self._forked:
             self._namespace = ts if self._namespace is None else self._namespace
             track = f'{track}@{self._namespace}'
@@ -157,11 +162,16 @@ class TrackExemplar(ExemplarEvents):
 
     def _tagged(self, track, events):
         tagged = []
+        upstream = self._upstream_who.get(track)
         for item in events:
-            who = self.bindings.who(track) or UNKNOWN
+            who = self.bindings.who(track)
             person = (self.bindings.tracks.get(track) or {}).get('person_id')
+            if who is None and upstream is not None and upstream[0] not in (None, UNKNOWN):
+                who, person = upstream      # an L2 fork reads no binding records: who the upstream lane says now
+            who = who or UNKNOWN
             item = dict(item, track_id=track, who=who, track_index=item.get('index'), **({'person_id': person}
-                                                                                          if person else {}))
+                                                                                          if person else {}),
+                        **({'track_scope': 'run'} if upstream is not None else {}))
             if item['event'] == 'exemplar.matched':
                 self._count += 1
                 self._counted.append((track, item['end_ms']))
@@ -250,6 +260,7 @@ class TrackExemplar(ExemplarEvents):
         with self._lock:
             super().reset()
             self.bindings, self._binding_events, self._namespace = TrackBindings(), [], None
+            self._upstream_who = {}
             self._first_seen, self._last_seen = {}, {}
 
     def status(self):

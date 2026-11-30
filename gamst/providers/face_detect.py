@@ -133,6 +133,16 @@ def pick(faces, width, height, *, cover=.25):
     return None
 
 
+def pick_upper(faces, width, height, *, top=.75):
+    """The face of a person box's upper part (:func:`gamst.providers.person_tracks.box_head_region`: the box's own width,
+    from its top): of the faces whose centre lies in the region's upper ``top`` share, the one nearest the region's
+    vertical centre line (the box's middle); a higher score decides between faces equally near. None when there is none."""
+    found = [(abs((x0 + x1) / 2 - width / 2) / max(width, 1.), -score, (score, (x0, y0, x1, y1), points))
+             for score, (x0, y0, x1, y1), points in faces if (y0 + y1) / 2 <= top * height]
+    return min(found, key=lambda item: item[:2])[2] if found else None
+
+
+PICKS = {'centre': pick, 'upper': pick_upper}    # which face of a region is the track's: a head region's / a box's
 INTERPOLATION = {'linear': 1, 'cubic': 2, 'lanczos': 4}       # cv2.INTER_LINEAR, INTER_CUBIC, INTER_LANCZOS4
 
 
@@ -169,17 +179,21 @@ class DetectedFaceEmbedder:
                                     cache_dir=cache_dir, threshold=min_score)
         return cls(detector, embedder, min_eye_px=min_eye_px, interpolation=interpolation, min_score=min_score)
 
-    def face(self, region):
-        """(score, box, points, aligned crop) of the region's face, or None."""
-        found = pick(self.detector.detect(region), region.shape[1], region.shape[0])
+    def face(self, region, pick=None):
+        """(score, box, points, aligned crop) of the region's face, or None. ``pick`` (:data:`PICKS`): which face is the
+        track's, ``centre`` (default: the region is centred on the head) or ``upper`` (the region is a person box's upper
+        part)."""
+        if pick not in (None, *PICKS):
+            raise ValueError(f'pick is one of {sorted(PICKS)}')
+        found = PICKS[pick or 'centre'](self.detector.detect(region), region.shape[1], region.shape[0])
         if found is None or found[0] < self.min_score or eye_distance(found[2]) < self.min_eye_px:
             return None
         return (*found, align(region, found[2], interpolation=self.interpolation))
 
-    def embed(self, region):
+    def embed(self, region, pick=None):
         if region is None:
             return None
-        found = self.face(region)
+        found = self.face(region, pick)
         if found is None:
             raise ValueError('no face at the centre of the head region')
         return self.embedder.embed(found[3])
