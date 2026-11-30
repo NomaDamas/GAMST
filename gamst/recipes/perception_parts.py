@@ -583,8 +583,55 @@ async def _voice_channels(options, context):
     return dict(module=module, spec=module.spec)
 
 
+IDENTITY_SETTINGS = ('device', 'compute_units')
+
+
+def identity_device(config, options, context=None):
+    """(config, how its device was chosen) of an identity model (SCRFD, LVFace, PersonViT: ONNX). In this order: the
+    item's ``device`` / ``compute_units`` (``--set person_binding.device=cpu``: ``"set"``), the role's own config (the
+    profile: ``"profile"``), else this host (:func:`gamst.crew.setup.onnx_device`: CoreML on Apple silicon, CUDA with an
+    NVIDIA GPU, else the CPU: ``"auto: <host>"``). Same model, same weights: only where it runs changes."""
+    config = dict(config)
+    given = {key: options[key] for key in IDENTITY_SETTINGS if key in (options or {})}
+    if given:
+        config.update(given)
+        if 'device' not in given and 'device' not in config:      # CoreML units name CoreML
+            config['device'] = 'coreml'
+        return config, 'set'
+    if 'device' in config:
+        return config, 'profile'
+    from ..crew.setup import onnx_device
+    found = (context or {}).get('onnx_device') or onnx_device()
+    config['device'] = found['device']
+    if found.get('compute_units'):
+        config['compute_units'] = found['compute_units']
+    return config, 'auto: ' + found['host']
+
+
+async def _identity_embedder(role, entry, options, context):
+    """The identity model's worker on the device :func:`identity_device` picks; ``context["devices"][role]`` says
+    which (get_pipeline's notes, the report, the HUD). A device picked for the host that does not start (e.g. no
+    CUDA build of ONNX Runtime in the model's environment) falls back to the CPU, and says so; a device the owner or
+    the profile named does not."""
+    raw, python, profile = entry
+    config, chosen = identity_device(raw, options, context)
+    try:
+        worker = await _open('RemoteEmbedder', (config, python, profile))
+    except Exception as error:
+        if not chosen.startswith('auto') or config.get('device', 'cpu') == 'cpu':
+            raise
+        failed = config['device']
+        config = dict({key: value for key, value in config.items() if key not in IDENTITY_SETTINGS}, device='cpu')
+        worker = await _open('RemoteEmbedder', (config, python, profile))
+        chosen = f'{chosen}; {failed} did not start ({str(error).splitlines()[0][:160] if str(error) else type(error).__name__}): cpu'
+    device = config.get('device', 'cpu')
+    context.setdefault('devices', {})[role] = dict(
+        device=device, **({'compute_units': config.get('compute_units')} if device == 'coreml' else {}), chosen=chosen)
+    return worker
+
+
 async def face_embedder(options, context):
-    return await _open('RemoteEmbedder', _entry(options, context, 'face.embedding'))
+    return await _identity_embedder('vision.face_identity', _entry(options, context, 'face.embedding'), options, context)
 
 
 async def body_embedder(options, context):
@@ -595,15 +642,17 @@ async def body_embedder(options, context):
     if body == 'off':
         return None
     if isinstance(body, dict):
-        return await _open('RemoteEmbedder', (dict(body['config']), body.get('python') or sys.executable, 'body.embedding'))
+        return await _identity_embedder('vision.body_identity', (dict(body['config']), body.get('python') or sys.executable,
+                                                                 'body.embedding'), options, context)
     try:
         entry = context['installed'](dict(use='role', role='vision.body_identity',
                                           candidate=options.get('body_candidate', 'personvit.vitb_msmt17')))
     except SystemExit as error:
         context.setdefault('notes', {})['body_identity'] = f'whole-body appearance is off: {error}'
         return None
-    return await _open('RemoteEmbedder', (dict(entry['config']), context.get('worker_python') or entry.get('python')
-                                          or sys.executable, 'body.embedding'))
+    return await _identity_embedder('vision.body_identity', (dict(entry['config']), context.get('worker_python') or
+                                                             entry.get('python') or sys.executable, 'body.embedding'),
+                                    options, context)
 
 
 async def _person_binding(options, context):
@@ -745,6 +794,11 @@ async def _rtmw_pose(options, context):
     for key in ('device', 'compute_units', 'det_every_ms', 'max_poses', 'fixed_batches'):   # the item's settings win
         if key in options:
             config[key] = options[key]
+    device = config.get('device', 'cpu')
+    context.setdefault('devices', {})['vision.pose'] = dict(
+        device=device, **({'compute_units': config.get('compute_units', 'CPUAndGPU')} if device == 'coreml' else {}),
+        chosen='set' if 'device' in options else 'profile')
+
     async def opener(settings):
         return await _open('RemoteRTMW', (dict(config, **settings), python, profile))
     tracks = None

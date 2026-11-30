@@ -1158,6 +1158,8 @@ async def build_pipeline(recipe, args, human, *, sources=None, modules=None, lan
             await pipeline.close()   # workers of the modules already built
             raise
     pipeline.recipe_context = context    # what a module added while it runs is built with
+    if context.get('devices'):           # where each model runs (get_pipeline's notes, the report, the HUD)
+        pipeline.notes['devices'] = {role: dict(value) for role, value in context['devices'].items()}
     return pipeline
 
 
@@ -1412,6 +1414,9 @@ async def _run_pipeline(recipe, args, human, out):
         built = (getattr(pipeline, 'recipe_context', None) or {}).get('notes') or {}
         if built:       # what a module left out while it was built (e.g. appearance off: its model is not set up)
             report['setup_notes'] = dict(built)
+        devices = (getattr(pipeline, 'notes', None) or {}).get('devices')
+        if devices:     # where each model ran and why (perception_parts.identity_device)
+            report['devices'] = {role: dict(value) for role, value in devices.items()}
         report['mode'] = pipeline.mode            # gamst.counting; an instruction may have switched it
         if pipeline.mode_changes:
             report['mode_changes'] = [dict(item) for item in pipeline.mode_changes]

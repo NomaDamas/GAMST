@@ -279,29 +279,60 @@ def _verify(path, expected):
     return value
 
 
-def onnx_session(path, *, device='cpu', compute_units='ALL', cache_dir=None, providers=None, free_size=1):
-    """ONNX Runtime session on the CPU, or on Apple's CoreML execution provider (``device='coreml'``: ML Program format,
-    ``compute_units`` ALL / CPUAndGPU / CPUAndNeuralEngine). ``cache_dir`` keeps CoreML's compiled model there
-    (``ModelCacheDirectory``) instead of a new temporary folder per session. Free input dimensions are fixed to
-    ``free_size`` (one crop per call; a detector's free height and width: its input size)."""
+DEVICES = ('cpu', 'coreml', 'cuda')
+COREML_UNITS = ('CPUAndGPU', 'ALL', 'CPUOnly', 'CPUAndNeuralEngine')
+# CoreML default for these models: the GPU in fp32. Measured on the owner's clips (docs/measurements/
+# identity-coreml-2026-11-30.md): CPUAndGPU gave the CPU's embeddings and decisions; ALL (with the Neural Engine) and
+# CPUOnly are options.
+COREML_DEFAULT_UNITS = 'CPUAndGPU'
+COREML_DISABLED_OPTIMIZERS = ('MatMulAddFusion',)
+
+
+def onnx_session(path, *, device='cpu', compute_units=COREML_DEFAULT_UNITS, cache_dir=None, providers=None,
+                 free_size=1, sha256=None):
+    """ONNX Runtime session on the CPU, on Apple's CoreML execution provider (``device='coreml'``: ML Program format,
+    ``compute_units`` CPUAndGPU / ALL / CPUOnly / CPUAndNeuralEngine) or on the CUDA execution provider
+    (``device='cuda'``, ``onnxruntime-gpu``; refused if CUDA does not take the session). Free input dimensions are fixed
+    to ``free_size`` (one crop per call; a detector's free height and width: its input size).
+
+    CoreML: the graph is first rewritten so that CoreML takes all of it (:func:`gamst.providers.onnx_rewrite.
+    split_rank5_gathers`: exact, the weights untouched), and the compiled model is kept in one folder per model, unit
+    and input size (:func:`gamst.providers.rtmw_pose.coreml_cache`: ``cache_dir``, else ``$GAMST_COREML_CACHE``, else
+    ``cache/coreml`` beside the weights' root), reused by every run; temporary copies of killed workers are removed.
+    ``sha256``: the file's digest when the caller has it (it names the cache folder)."""
     import onnxruntime
+    if device not in DEVICES:
+        raise ValueError("device is 'cpu', 'coreml' or 'cuda'")
+    source = str(path)
     if providers is None and device == 'coreml':
-        options = {'ModelFormat': 'MLProgram', 'MLComputeUnits': compute_units}
-        if cache_dir:
-            Path(cache_dir).mkdir(parents=True, exist_ok=True)
-            options['ModelCacheDirectory'] = str(cache_dir)
-        providers = [('CoreMLExecutionProvider', options), 'CPUExecutionProvider']
-    elif device not in ('cpu', 'coreml'):
-        raise ValueError("device is 'cpu' or 'coreml'")
+        from .onnx_rewrite import split_rank5_gathers
+        from .rtmw_pose import clear_dead_coreml_temp, coreml_cache, coreml_providers
+        if compute_units not in COREML_UNITS:
+            raise ValueError(f"compute_units is one of {', '.join(COREML_UNITS)}")
+        sha256 = sha256 or _verify(path, None)
+        clear_dead_coreml_temp()
+        # bytes have no path for ONNX Runtime to key its cache on: the key is the file's digest (alphanumeric only)
+        source, _ = split_rank5_gathers(Path(path).read_bytes(), cache_key=f'gamst{sha256[:32]}nofuse')
+        providers = coreml_providers(compute_units, coreml_cache(path, cache_dir), sha256, f'nofuse-{free_size}')
+        # ONNX Runtime's MatMul + Add fusion makes Gemm nodes whose weights the CoreML EP writes transposed into the
+        # model text instead of its weight file: off, LVFace-B compiled to 1.3 GB instead of 1.9 GB (PersonViT-B 0.65
+        # instead of 1.6), loaded in 16-18 s instead of 47 and ran 11.8 instead of 14.5 ms, the output the same
+        # (docs/measurements/identity-coreml-2026-11-30.md). CoreML compiles the graph itself.
+        extra = dict(disabled_optimizers=list(COREML_DISABLED_OPTIMIZERS))
+    else:
+        extra = {}
     from ..resources import session_options
     options = session_options()      # the run's CPU budget (gamst/resources.py)
-    probe = onnxruntime.InferenceSession(str(path), providers=['CPUExecutionProvider'])
+    probe = onnxruntime.InferenceSession(source, providers=['CPUExecutionProvider'])
     for item in probe.get_inputs():     # one crop per call: a fixed batch, which CoreML compiles whole
         for dimension in item.shape:
             if isinstance(dimension, str):
                 options.add_free_dimension_override_by_name(dimension, free_size)
     del probe
-    return onnxruntime.InferenceSession(str(path), options, providers=providers or ['CPUExecutionProvider'])
+    if providers is None and device == 'cuda':
+        from .rtmw_pose import cuda_session
+        return cuda_session(path, options)
+    return onnxruntime.InferenceSession(source, options, providers=providers or ['CPUExecutionProvider'], **extra)
 
 
 # ---------------------------------------------------------------- identity gallery and embedding backends
@@ -347,10 +378,11 @@ class LVFaceEmbedder:
         self.output_name = session.get_outputs()[0].name
 
     @classmethod
-    def from_local(cls, path, *, sha256=None, providers=None, device='cpu', compute_units='ALL', cache_dir=None):
+    def from_local(cls, path, *, sha256=None, providers=None, device='cpu', compute_units=COREML_DEFAULT_UNITS,
+                   cache_dir=None):
         digest = _verify(path, sha256)
-        model = cls(onnx_session(path, device=device, compute_units=compute_units, cache_dir=cache_dir, providers=providers),
-                    f'lvface:{digest[:16]}')
+        model = cls(onnx_session(path, device=device, compute_units=compute_units, cache_dir=cache_dir, providers=providers,
+                                 sha256=digest), f'lvface:{digest[:16]}')
         model.embed(_np().zeros((112, 112, 3), 'uint8'))     # CoreML specializes on the first call: here, not on a frame
         return model
 
@@ -388,10 +420,10 @@ class ReIDEmbedder:
 
     @classmethod
     def from_local(cls, path, *, sha256=None, providers=None, height=256, width=128, name='osnet-ain', device='cpu',
-                   compute_units='ALL', cache_dir=None, mean=IMAGENET[0], std=IMAGENET[1]):
+                   compute_units=COREML_DEFAULT_UNITS, cache_dir=None, mean=IMAGENET[0], std=IMAGENET[1]):
         digest = _verify(path, sha256)
-        model = cls(onnx_session(path, device=device, compute_units=compute_units, cache_dir=cache_dir, providers=providers),
-                    f'{name}:{digest[:16]}', height=height, width=width, mean=mean, std=std)
+        model = cls(onnx_session(path, device=device, compute_units=compute_units, cache_dir=cache_dir, providers=providers,
+                                 sha256=digest), f'{name}:{digest[:16]}', height=height, width=width, mean=mean, std=std)
         model.embed(_np().zeros((height, width, 3), 'uint8'))
         return model
 
