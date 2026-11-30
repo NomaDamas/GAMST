@@ -23,6 +23,7 @@ Request::
             "rhythm": {"input", "channel", "band"}},
    "mode": "count" | "search", "timing": "realtime" | "post",
    "pose": CANDIDATE, "asr": CANDIDATE, "with": [...], "without": [...], "set": ["MODULE.KEY=VALUE"],
+   "resources": {"cpu_share": 0.5, "nice": 5, "l2_nice": 15},      optional: how much of this machine GAMST may take
    "consent": {"remote_asr": true}, "start": false, "wait": false}
                        remote_asr: the cost of a hosted, paid recogniser was accepted (a cost notice, not consent);
                        a camera or microphone needs nothing more: installing GAMST is the consent (owner, 2026-11-28;
@@ -34,7 +35,10 @@ part of :data:`gamst.recipes.parts.PARTS`. The pose model is the measured rule o
 the start of a realtime run with MediaPipe full as its fallback; post mode counts every frame with it). Who adds the
 person binding and its few-shot reference, checked here by :mod:`gamst.person_reference`. Words add the word lanes of
 ``person-term-count`` unchanged (decision 48). The semantic VLM lane is in every composed recipe with a picture input,
-OFF (decision 47).
+OFF (decision 47). How it then runs here and now (who each person is decided where, by timing; the identity models'
+device; one person on one track or several; the machine budget) is resolved by :mod:`gamst.recipes.choices`, the same
+rules the run applies: ``resolved`` in the answer of :func:`validate_request` and :func:`compose`, overridable through
+``set`` (``person_binding.identity``, ``person_binding.exclusive``, ``person_binding.device``) and ``resources``.
 """
 from __future__ import annotations
 
@@ -46,8 +50,8 @@ from pathlib import Path
 import re
 import sys
 
-KEYS = ('name', 'recipe', 'inputs', 'who', 'what', 'mode', 'timing', 'pose', 'asr', 'with', 'without', 'set', 'consent',
-        'start', 'wait')
+KEYS = ('name', 'recipe', 'inputs', 'who', 'what', 'mode', 'timing', 'pose', 'asr', 'with', 'without', 'set', 'resources',
+        'consent', 'start', 'wait')
 INPUT_KEYS = ('camera', 'video', 'microphone', 'audio', 'sensors')
 WHAT_KEYS = ('movement', 'words', 'rhythm')
 VIDEO_FILES = ('.mp4', '.mov', '.m4v', '.mkv', '.webm', '.avi')
@@ -663,6 +667,11 @@ def _plan(request, folders):
         if request.get(key) is not None and (not isinstance(request[key], list) or not all(
                 isinstance(item, str) and item for item in request[key])):
             missing.append(f'{key}: a list of names' + (' MODULE.KEY=VALUE' if key == 'set' else '') + '.')
+    from .choices import check_resources
+    try:
+        resources = check_resources(request.get('resources'))
+    except ValueError as error:
+        missing.append(f'{error}.')
     if request.get('name') is not None and not (isinstance(request['name'], str) and re.fullmatch(
             r'[a-z0-9][a-z0-9-]{0,63}', request['name'])):
         missing.append('name: lowercase letters, digits and dashes, at most 64.')
@@ -703,11 +712,25 @@ def _plan(request, folders):
         if request.get('pose'):
             chosen = with_pose(chosen, request['pose'])
             raw = with_pose(raw, request['pose'])
-        if request.get('set'):
-            chosen = with_settings(chosen, request['set'])
-            raw = with_settings(raw, request['set'])
+        from ..rules.refinements import split_settings
+        plain, refine_settings = split_settings(request.get('set'))     # refine.<id>...: rule refinements
+        if plain:
+            chosen = with_settings(chosen, plain)
+            raw = with_settings(raw, plain)
+        if refine_settings:     # kept in the recipe; the run adds the refinements by the same rules
+            raw = dict(raw, refine=refine_settings)
     except (ValueError, SystemExit) as error:
         return [f'{error}'.rstrip('.') + '.'], None
+    from .choices import preview
+    try:        # how the run resolves it here and now (gamst/recipes/choices.py): the same rules as gamst recipe run
+        resolved, refined = preview(chosen, timing, resources_given=resources or None,
+                                    refine_settings=raw.get('refine') or (),
+                                    movement=movement.get('exemplar') or dict(rule=movement.get('rule'))
+                                    if movement else None)
+    except SystemExit as error:
+        return [f'{error}'.rstrip('.') + '.'], None
+    if resources:
+        raw = dict(raw, resources=resources)
     lacking = [reference for reference in chosen.get('references', ()) if not reference.get('optional')
                and reference['kind'] in given and not given[reference['kind']]]
     hints = dict(exemplar='what.movement (a rule with its text, or an enrolled movement file)',
@@ -729,7 +752,7 @@ def _plan(request, folders):
                       'run with --allow-remote-diarization once the cost is accepted.')
     return [], dict(inputs=inputs, timing=timing, mode=mode, movement=movement, words=words, rhythm=rhythm, who=who,
                     base=base, raw=raw, chosen=chosen, include=include, exclude=exclude, reasons=reasons, hosted=hosted,
-                    before=before)
+                    before=before, resolved=resolved, refined=refined)
 
 
 def validate_request(request, *, folders=None):
@@ -739,7 +762,10 @@ def validate_request(request, *, folders=None):
     calls, waiting until the cost is accepted (a camera or microphone is not asked about: installing is the consent). A photo few-shot is checked after it is
     enrolled (:func:`enroll_photos`, then :func:`gamst.person_reference.check`, as compose does)."""
     missing, plan = _plan(request, folders)
-    return dict(ok=not missing, missing=missing, before_run=plan['before'] if plan else [])
+    from ..rules.refinements import available
+    return dict(ok=not missing, missing=missing, before_run=plan['before'] if plan else [],
+                resolved=plan['resolved'] if plan else [],
+                refinements=dict(plan['refined'] if plan else dict(added=[], skipped=[]), available=available()))
 
 
 def compose(request, *, folders=None, out=None, out_dir=None, actor='user', profile=None):
@@ -780,6 +806,9 @@ def compose(request, *, folders=None, out=None, out_dir=None, actor='user', prof
     if any(item['name'] == 'semantic' for item in raw['modules']):
         reasons.append(dict(capability='semantic', chose='off', why='the VLM interpretation stays OFF (decision 47); '
                             'with "with": ["semantic"] it runs as a causal state chain (explain_state)'))
+    for choice in plan['resolved']:     # resolved by itself (gamst/recipes/choices.py); the run applies the same rules
+        if choice['choice'] == 'identity' or not str(choice['by']).startswith(('auto', 'default')):
+            reasons.append(dict(capability=choice['choice'], chose=choice['chose'], why=f"{choice['by']}: {choice['why']}"))
     reasons.append(dict(capability='timing', chose=timing, why=(
         'realtime: counts as frames arrive; what the live lane cannot reach in time is counted late by L2, as '
         'corrections' if timing == 'realtime' else 'post: a finished file, every frame in the largest batches, nothing '
@@ -890,6 +919,8 @@ def compose(request, *, folders=None, out=None, out_dir=None, actor='user', prof
                 modules=[item['name'] for item in chosen['modules']],
                 left_out=left_out,
                 records=list(chosen.get('records', ())), setup_roles=roles, required_fps=verdict.get('required_fps'),
+                resolved=plan['resolved'], refinements=dict(plan['refined'], available=__import__(
+                    'gamst.rules.refinements', fromlist=['available']).available()),
                 setup=f'gamst recipe setup {recipe_path} --dry-run')
 
 

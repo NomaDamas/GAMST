@@ -321,7 +321,8 @@ def onnx_session(path, *, device='cpu', compute_units=COREML_DEFAULT_UNITS, cach
         extra = dict(disabled_optimizers=list(COREML_DISABLED_OPTIMIZERS))
     else:
         extra = {}
-    options = onnxruntime.SessionOptions()
+    from ..resources import session_options
+    options = session_options()      # the run's CPU budget (gamst/resources.py)
     probe = onnxruntime.InferenceSession(source, providers=['CPUExecutionProvider'])
     for item in probe.get_inputs():     # one crop per call: a fixed batch, which CoreML compiles whole
         for dimension in item.shape:

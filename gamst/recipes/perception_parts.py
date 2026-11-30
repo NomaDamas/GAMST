@@ -658,6 +658,63 @@ async def body_embedder(options, context):
 async def _person_binding(options, context):
     """Who each track is (gamst/providers/person_binding.py): face + whole-body appearance against every enrolled person."""
     from ..providers.person_binding import PersonBinding
+    face, body, references, arguments = await _identity_models(options, context)
+    module = PersonBinding(face, body, references=references, session=context.get('session'), **arguments)
+    return dict(module=module, spec=module.spec)
+
+
+async def _person_tracks(options, context):
+    """The upstream person-track lane (gamst/providers/person_tracks.py): the pose model's own person detector at a
+    cadence, a motion tracker on every frame and who each track is (face + whole-body appearance), once per input; the
+    pose lanes crop its boxes (``"tracks"`` of the pose item names it)."""
+    from ..providers.person_tracks import PersonTracks
+    pose = next((item for item in context['recipe']['modules'] if item.get('tracks') == options['name']), None)
+    if pose is None or pose['use'] != 'rtmw-pose':
+        raise SystemExit(f"{options['name']}: no RTMW pose item reads its tracks (\"tracks\": \"{options['name']}\")")
+    config, python, profile = _entry(pose, context, 'rtmw.pose')
+    for key in ('device', 'compute_units'):
+        if key in pose:
+            config[key] = pose[key]
+    config.update(detector_only=True, det_every_ms=0, max_poses=int(options.get('max_poses', pose.get('max_poses', 4))))
+    thread = None
+    if options.get('own_thread', True):      # its own event loop: its workers are opened there (gamst/lane_thread.py)
+        from ..lane_thread import LaneThread
+        thread = LaneThread(f"gamst-{options['name']}")
+
+    async def opened():
+        detector = await _open('RemoteRTMW', (config, python, profile))
+        try:
+            return (detector, *await _identity_models(options, context))
+        except BaseException:
+            await detector.close()
+            raise
+    try:
+        detector, face, body, references, arguments = await (thread.run(opened()) if thread else opened())
+    except BaseException:
+        if thread is not None:
+            thread.stop()
+        raise
+    for name in ('adaptive', 'wait_below_ms', 'slow_above_ms', 'detect_slow_above_ms', 'catch_up_lead_ms',
+                 'catch_up_cap_ms'):
+        if name in options:
+            arguments[name] = options[name]
+    arguments.setdefault('adaptive', context.get('timing') != 'post')
+    if 'catch_up_cap_ms' not in arguments and isinstance(options.get('catch_up'), dict):
+        arguments['catch_up_cap_ms'] = int(options['catch_up'].get('max_lookback_ms', 15000))
+    module = PersonTracks(face, body, detector=detector, det_every_ms=int(options.get('det_every_ms', 500)),
+                          max_poses=int(options.get('max_poses', 4)), references=references,
+                          session=context.get('session'), thread=thread, **arguments)
+    if getattr(face, 'face_input', 'aligned') != 'region':
+        context.setdefault('notes', {})['person_tracks'] = (
+            'the face model has no face detector (face_input aligned): faces are not found in person boxes; '
+            'set up the face identity with its detector (SCRFD)')
+    context.setdefault('track_tables', {})[options['name']] = module.table
+    return dict(module=module, spec=module.spec)
+
+
+async def _identity_models(options, context):
+    """(face, body, references, arguments) of a person-binding or person-tracks item."""
+    from ..providers.person_binding import appearance_defaults
     arguments = {name: options[name] for name in ('face_threshold', 'face_reject', 'body_threshold', 'margin',
                                                   'face_every_ms', 'body_every_ms', 'lost_ms') if name in options}
     references = options.get('references') or [options.get('reference', 'person')]
@@ -676,16 +733,14 @@ async def _person_binding(options, context):
         if face is not None:
             await face.close()
         raise
-    from ..providers.person_binding import appearance_defaults
     arguments = dict(appearance_defaults(body), **arguments)       # provisional, per re-ID model; the item's values win
     for name in ('body_reject', 'confirm_every_ms', 'continue_ms', 'continue_iou', 'anonymous', 'scene_cuts',
-                 'appearance_across_cuts', 'scene_threshold', 'reject_after', 'reach_back', 'wait_for_scores'):
+                 'appearance_across_cuts', 'scene_threshold', 'reject_after', 'reach_back', 'wait_for_scores', 'exclusive', 'concurrent_face'):
         if name in options:
             arguments[name] = options[name]
     # a finished file (--timing post): each frame waits for its face and body scores, none is dropped (accuracy first)
     arguments.setdefault('wait_for_scores', context.get('timing') == 'post')
-    module = PersonBinding(face, body, references=references, session=context.get('session'), **arguments)
-    return dict(module=module, spec=module.spec)
+    return face, body, references, arguments
 
 
 async def _target_person(options, context):
@@ -758,10 +813,16 @@ async def _rtmw_pose(options, context):
 
     async def opener(settings):
         return await _open('RemoteRTMW', (dict(config, **settings), python, profile))
+    tracks = None
+    if options.get('tracks'):       # the upstream person-track lane's boxes (built before this item)
+        tracks = (context.get('track_tables') or {}).get(options['tracks'])
+        if tracks is None:
+            raise SystemExit(f"{options['name']} reads the tracks of {options['tracks']!r}, which is not built before it")
     remote = await opener({})
     return dict(module=RTMWPosePlugin(remote, joints=options.get('joints'), tracker=options.get('tracker', 'ocsort'),
                                       batch=int(options.get('batch') or 1), opener=opener,
-                                      fork_settings=options.get('l2_settings')))
+                                      fork_settings=options.get('l2_settings'), tracks=tracks,
+                                      crop_scale=options.get('crop_scale')))
 
 
 TRANSCRIPTS = ('speech.transcript_words', 'speech.transcript_update')    # signal names of utterances
@@ -1033,6 +1094,8 @@ def parts(Part):
         'target-person': Part('module', role='vision.face_identity', candidate='lvface.b', build=_target_person),
         'person-binding': Part('module', role='vision.face_identity', candidate='lvface.b', build=_person_binding,
                                extra_roles=(('body_candidate', 'vision.body_identity', 'personvit.vitb_msmt17'),)),
+        'person-tracks': Part('module', role='vision.face_identity', candidate='lvface.b', build=_person_tracks,
+                              extra_roles=(('body_candidate', 'vision.body_identity', 'personvit.vitb_msmt17'),)),
         'sapiens2-pose': Part('module', role='vision.pose', candidate='sapiens2.1b', build=_sapiens2_pose),
         'rtmw-pose': Part('module', role='vision.pose', candidate='rtmw.l_384x288', build=_rtmw_pose),
         'active-speaker': Part('module', role='vision.active_speaker', candidate='lightasd.ava', build=_active_speaker),

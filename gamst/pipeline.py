@@ -95,12 +95,17 @@ from .plugins import InputFrame
 from .redact import public_error, public_text
 
 CATCH_UP = dict(lag_ms=2000, max_lookback_ms=10000, tail_ms=1500, workers=2, speed=None, min_free_pct=None,
-                replica_mb=None)
+                replica_mb=None, sustain_ms=0)
 # Video (L2 for video, see Pipeline._skip_video): ``lag_ms`` is the deadline of a waiting frame, ``max_lookback_ms`` the
 # pre-roll (frames before the cut that only build state), ``tail_ms`` how far past the newest waiting frame the worker
 # owns (the live lane's own warm-up after it resumes), ``workers`` the L2 chains; ``min_free_pct`` / ``replica_mb``: a
 # chain is started only while free system memory stays above that share after taking ``replica_mb`` more. L2 is for
 # realtime only: a recording read at the pace of its processing (timing post) is never behind, so it is never cut.
+# ``sustain_ms`` (video): a real backlog only, never a moment's hiccup: the lane is cut when it has been more than
+# ``lag_ms`` behind for ``sustain_ms`` of capture time in a row and is not catching up (its lag did not fall over that
+# time); a lane that keeps up on average starts no L2 at all (owner, 2026-11-30: lanes are only a safety net). Beyond
+# ``HARD_LAG`` x ``lag_ms`` it is cut at once.
+HARD_LAG = 4
 
 GAPS = CapabilitySpec('pipeline.gaps', 'pipeline.gaps', 'events', 'gamst.pipeline', '1',
                       (OutputField('events', 'array'),), 'frame', interpretation='measurement', license='Apache-2.0')
@@ -217,6 +222,15 @@ def memory_allows(more_mb, min_free_pct):
     from .memory_budget import free_and_total
     free, total = free_and_total()
     return free is not None and total and (free - more_mb * 1024 * 1024) / total * 100 >= min_free_pct
+
+
+def _resources():
+    """The run's budget (gamst/resources.py): what GAMST may take of this machine."""
+    from .resources import status
+    try:
+        return status()
+    except ValueError as error:     # a setting that is not a number: said, not raised
+        return dict(error=str(error))
 
 
 async def _nth(called, index):
@@ -500,7 +514,8 @@ class Pipeline:
                                   newest_ms=None, until=None, latency=deque(maxlen=LOG), lag=deque(maxlen=LOG),
                                   busy_ms=0., catch_up=catch_up, todos=deque(), claims=deque(maxlen=64), workers=[],
                                   catch=dict(skips=0, skipped_ms=0, done=0, failed=0, max_pending=0, max_pending_ms=0,
-                                             heard_ms=0, busy_ms=0., wait_ms=deque(maxlen=LOG), todos=deque(maxlen=64)),
+                                             heard_ms=0, busy_ms=0., wait_ms=deque(maxlen=LOG), todos=deque(maxlen=64),
+                                             intervals=0),
                                   slowdown=slowdown)
         if catch_up:
             for source, _ in links:
@@ -564,10 +579,37 @@ class Pipeline:
             if lane.get('backlog') != 'spill' or entry['paused'] or self._paced and not self._keeping_up:
                 return False    # timing post, or the input ended: what waits is worked off by the lane, nothing is late
             newest = self.inputs.get(head.source, {}).get('last_ms')
-            return newest is not None and newest - head.frame.timestamp_ms > config['lag_ms'] and \
-                self._video_chain(lane) is not None
+            ready = getattr(entry['module'], 'ready_ms', None)
+            if callable(ready) and newest is not None:
+                # a lane that reads another lane's per-frame output (the pose lane, the upstream person tracks) is behind
+                # only by what it could already process: waiting for that lane is not a backlog an L2 worker could take
+                given = ready()
+                newest = newest if given is None else min(newest, given)
+            if newest is None:
+                return False
+            lag = newest - head.frame.timestamp_ms
+            if not self._sustained(lane, config, newest, lag):
+                return False
+            return self._video_chain(lane) is not None
         return not self._paced and head.frame.modality == 'audio' and \
             _now_ms() - head.frame.timestamp_ms > config['lag_ms']
+
+    @staticmethod
+    def _sustained(lane, config, newest, lag):
+        """A video lane ``lag`` behind its input's newest frame: is it a real backlog (``sustain_ms``, :data:`CATCH_UP`)?"""
+        if lag <= config['lag_ms']:
+            lane.pop('behind', None)
+            return False
+        sustain = config.get('sustain_ms') or 0
+        if not sustain or lag > HARD_LAG * config['lag_ms']:
+            return True
+        behind = lane.setdefault('behind', dict(since=newest, lag=lag))
+        if newest - behind['since'] < sustain:
+            return False
+        if lag < behind['lag']:      # it is catching up by itself: look again over the next stretch
+            lane['behind'] = dict(since=newest, lag=lag)
+            return False
+        return True
 
     async def _skip(self, lane):
         """Skip the leader to now. The audio it did not hear becomes a TODO for a catch-up worker; nothing is lost.
@@ -646,7 +688,9 @@ class Pipeline:
             if not isinstance(event, dict) or type(event.get('end_ms')) not in (int, float):
                 return True
             key = (event.get('event'), event.get('label'),
-                   str(event.get('person', event.get('person_id', event.get('who')))))
+                   str(event.get('person', event.get('person_id', event.get('who')))),
+                   # a track of the upstream lane has one id in every lane: two tracks' events are two
+                   event.get('track_id') if event.get('track_scope') == 'run' else None)
             if any(other_key == key and other_late != late and abs(end - event['end_ms']) <= SAME_EVENT_MS
                    for end, other_key, other_late in seen):
                 return False
@@ -712,7 +756,13 @@ class Pipeline:
         start = max(first, owned + 1)
         until = max(newest + int(config['tail_ms']), start)
         recent = lane.get('recent') or deque()
-        pre = [item for item in recent if item.frame.timestamp_ms >= start - config['max_lookback_ms']]
+        # where the pre-roll starts: ``max_lookback_ms`` before, or where the leader says its state must be rebuilt from
+        # (``catch_up_from``: the upstream person-track lane, from before the last face that confirmed a person)
+        lookback = start - config['max_lookback_ms']
+        rule = getattr(self.modules[name]['module'], 'catch_up_from', None)
+        if callable(rule):
+            lookback = max(lookback, min(start, int(rule(start))))
+        pre = [item for item in recent if item.frame.timestamp_ms >= lookback]
         for item in list(recent):
             if item not in pre:
                 self._release(item)
@@ -721,7 +771,7 @@ class Pipeline:
         # lane gives its own back)
         for item in sorted(lane['busy'], key=lambda item: item.frame.timestamp_ms):
             at = item.frame.timestamp_ms
-            if item.media and item.frame.data is not None and start - config['max_lookback_ms'] <= at < start:
+            if item.media and item.frame.data is not None and lookback <= at < start:
                 kept = self._keep(item.frame.data, item.source, at)
                 if kept is not None:
                     pre.append(_Item(list(item.names), replace(item.frame, data=None), True, False, source=item.source,
@@ -739,7 +789,11 @@ class Pipeline:
         todo = dict(id=catch['skips'], video=True, source=items[0].source, names=list(items[0].names), chain=chain,
                     snapshots=snapshots,
                     start_ms=start, end_ms=until, from_ms=pre[0].frame.timestamp_ms if pre else start, until_ms=until,
-                    frames=len(items), items=pre + items, created=time.monotonic(), state='waiting', snapshot=None)
+                    frames=len(items), items=pre + items, created=time.monotonic(), state='waiting', snapshot=None,
+                    lookback_ms=start - lookback)
+        jumped = getattr(self.modules[name]['module'], 'skipped', None)
+        if callable(jumped):        # the leader of a video lane: it jumps over [start, until] (an upstream lane holds it)
+            await _call(jumped, start, until)
         catch['skipped_ms'] += until - start
         entry['todos'].append(todo)
         lane.setdefault('collecting', []).append(todo)
@@ -782,6 +836,8 @@ class Pipeline:
                 forks[member] = await _call(self.modules[member]['module'].fork)
                 if member in todo['snapshots'] and callable(getattr(forks[member], 'restore', None)):
                     await _call(forks[member].restore, todo['snapshots'][member])
+                if callable(getattr(forks[member], 'owns', None)):     # what of its frames is its own (the rest: pre-roll)
+                    await _call(forks[member].owns, low, high)
             context = _Context(lane, forks=forks, keep=keep, correction=True, owner=todo['id'])   # L2: realtime only
             leader, width = forks[name], int(lane.get('batch') or 1)
             source = self.inputs.get(todo['source'], {})
@@ -814,11 +870,12 @@ class Pipeline:
                 else:
                     outputs = [await _call(leader.process, frame) for frame in frames]
                 for item, frame, output in zip(ready, frames, outputs):
-                    await self._commit(name, entry, frame, output, context, keep=keep)
+                    self._hand_on(await self._commit(name, entry, frame, output, context, keep=keep))
                     for member in item.names:
                         if member != name and member in forks:
-                            await self._commit(member, self.modules[member], frame,
-                                               await _call(forks[member].process, frame), context, keep=keep)
+                            self._hand_on(await self._commit(member, self.modules[member], frame,
+                                                             await _call(forks[member].process, frame), context,
+                                                             keep=keep))
                     self._release(item)
                 done += len(batch)
                 last = frames[-1]
@@ -826,7 +883,7 @@ class Pipeline:
             for member, fork in forks.items():
                 if callable(getattr(fork, 'finish', None)) and last is not None:
                     output = await _call(fork.finish)
-                    await self._commit(member, self.modules[member], last, output, context, keep=keep)
+                    self._hand_on(await self._commit(member, self.modules[member], last, output, context, keep=keep))
             todo['state'] = 'done'
             catch['done'] += 1
         except asyncio.CancelledError:
@@ -844,6 +901,12 @@ class Pipeline:
             todo['items'] = []
             if todo in (lane.get('collecting') or ()):
                 lane['collecting'].remove(todo)
+            back = getattr(self.modules[name]['module'], 'caught_up', None)
+            if callable(back):      # what the leader held for this interval is settled (done or failed)
+                try:
+                    await _call(back, low, high)
+                except Exception:
+                    pass
             for member, fork in forks.items():
                 back = getattr(self.modules[member]['module'], 'give_back', None)
                 try:
@@ -856,6 +919,7 @@ class Pipeline:
             took = time.monotonic() - started
             catch['busy_ms'] += 1000 * took
             catch['wait_ms'].append(round(1000 * (time.monotonic() - todo['created'])))
+            catch['intervals'] += 1      # every finished or failed interval (todos keeps the newest 64)
             catch['todos'].append(dict(id=todo['id'], start_ms=todo['start_ms'], end_ms=todo['until_ms'],
                                        from_ms=todo['from_ms'], state=todo['state'], frames=done,
                                        took_ms=round(1000 * took), **({'error': todo['error']} if 'error' in todo else {})))
@@ -863,6 +927,12 @@ class Pipeline:
                 entry['todos'].remove(todo)
             if not self._closed:
                 self._start_catch_up(name)
+
+    def _hand_on(self, records):
+        """An L2 chain's committed records go to the application's hook too (a view shows them late, a report keeps
+        them), with the next frame's (from #386)."""
+        if self._collected is not None and records:
+            self._collected += records
 
     async def _feed_fork(self, source, frame, output, context):
         """Route a result of an L2 chain to the chain's modules that read it (their forks); nothing else sees it."""
@@ -941,6 +1011,7 @@ class Pipeline:
             catch['busy_ms'] += 1000 * took
             catch['heard_ms'] += round(heard)
             catch['wait_ms'].append(round(1000 * (time.monotonic() - todo['created'])))
+            catch['intervals'] += 1      # every finished or failed interval (todos keeps the newest 64)
             catch['todos'].append(dict(id=todo['id'], start_ms=todo['start_ms'], end_ms=todo['end_ms'],
                                        from_ms=todo['from_ms'], state=todo['state'], heard_ms=round(heard),
                                        took_ms=round(1000 * took), **({'error': todo['error']} if 'error' in todo else {})))
@@ -2240,7 +2311,8 @@ class Pipeline:
         return dict(entry['catch_up'], skips=catch['skips'], skipped_ms=catch['skipped_ms'], done=catch['done'],
                     failed=catch['failed'], pending=len(entry['todos']), max_pending=catch['max_pending'],
                     max_pending_ms=catch['max_pending_ms'], heard_ms=catch['heard_ms'], busy_ms=round(catch['busy_ms']),
-                    todo_to_done_ms=_percentiles(catch['wait_ms']), todos=list(catch['todos']))
+                    todo_to_done_ms=_percentiles(catch['wait_ms']), intervals=catch['intervals'],
+                    todos=list(catch['todos']), todos_shown=f"the newest {catch['todos'].maxlen} of {catch['intervals']}")
 
     def status(self):
         """What is connected, on, behind, lost and complete; times are capture times in ms.
@@ -2261,6 +2333,7 @@ class Pipeline:
             **({'mode_changes': [dict(item) for item in self.mode_changes]} if self.mode_changes else {}),
             backlog_bytes=self._held_bytes, max_backlog_bytes=self.max_backlog_bytes,
             **({'audio_memory': {key: memory.status() for key, memory in self.memories.items()}} if self.memories else {}),
+            resources=_resources(),
             **({'video_memory': self._video_memory.status()} if self._video_memory is not None else {}),
             inputs={key: dict(modality=value['modality'], frames=value['frames'], last_ms=value['last_ms'],
                               derived_from=value['derived_from'], host_fed=value['source'] is None,

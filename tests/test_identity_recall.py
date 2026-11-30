@@ -188,7 +188,7 @@ class ScenePropagationTest(unittest.TestCase):
                 evidence[(ts, 'b')] = (self.FACE, self.LOOK)
         reference = dict(kind='person', name='P', face_model='face', face=[self.FACE] * 3, consent=dict(statement='t'))
         options = dict(dict(face_threshold=.5, face_reject=.2, body_threshold=.99, body_reject=.5, anonymous=False,
-                            delay_ms=100, slack_ms=0), **options)
+                            delay_ms=100, slack_ms=0, exclusive=True), **options)
         events, module = replay(synthetic_dump(tracks, cuts), evidence, {'person': reference}, face_model='face',
                                 body_model='body', **options)
         return [(item['event'], item['track_id'], item.get('by') or item.get('reason'), item['start_ms'], item['end_ms'])
@@ -219,14 +219,14 @@ class ScenePropagationTest(unittest.TestCase):
         reference = dict(kind='person', name='P', face_model='face', face=[self.FACE] * 3, consent=dict(statement='t'))
         events, _ = replay(synthetic_dump(tracks), evidence, {'person': reference}, face_model='face', body_model='body',
                            face_threshold=.5, face_reject=.2, body_threshold=.99, anonymous=False, scene_threshold=.9,
-                           slack_ms=0)
+                           slack_ms=0, exclusive=True)      # one person on one track at a time (an option since decision 74)
         self.assertEqual([item for item in events if item.get('track_id') == 'a' and item['event'] == 'person.bound'], [])
 
 
 class ReachBackTest(unittest.TestCase):
     def bound_again(self, reach_back, other=False):
         from gamst.providers.person_binding import TrackBindings
-        b = TrackBindings(reach_back=reach_back)
+        b = TrackBindings(reach_back=reach_back, exclusive=True)
         for ts in (0, 100, 300):
             b.seen('a', ts)
         b.bind('a', 'P', 100, 'face')
@@ -246,7 +246,7 @@ class ReachBackTest(unittest.TestCase):
 
     def test_a_face_of_the_track_that_said_someone_else_still_bounds_it(self):
         from gamst.providers.person_binding import TrackBindings
-        b = TrackBindings(reach_back=True)
+        b = TrackBindings(reach_back=True, exclusive=True)
         for ts in (0, 100, 300, 600):
             b.seen('a', ts)
         b.bind('a', 'P', 100, 'face')

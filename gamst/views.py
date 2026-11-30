@@ -278,6 +278,10 @@ class CountView(_Window):
                 ' (나중에: 모든 프레임, 가장 정확한 모델)' if timing == 'post' else ''),
                 f"pose {pose.get('candidate') or pose['use']}" + (' (post: every frame)' if timing == 'post' else '')),
                 (150, 150, 150)))
+        from .recipes.choices import hud_line
+        chosen = hud_line(notes.get('resolved'))     # who each person is, decided where (recipes/choices.py)
+        if chosen:
+            lines.append((self._say(*chosen), (150, 150, 150)))
         devices = notes.get('devices')
         if isinstance(devices, dict) and devices:     # where each model runs (recipes.perception_parts.identity_device)
             short = {'vision.pose': ('자세', 'pose'), 'vision.face_identity': ('얼굴', 'face'),

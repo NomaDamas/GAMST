@@ -100,8 +100,11 @@ class TrackBindings:
     ``start_ms`` of the same person), a retroactive start never reaches back to or before the end of any earlier
     binding of the person, and binding a person moves them off the track that holds them."""
 
-    def __init__(self, names=None, *, reach_back=False):
-        self.reach_back = bool(reach_back)
+    def __init__(self, names=None, *, reach_back=False, exclusive=False):
+        """``exclusive``: one person on at most one track at any time (a new binding moves them off the track that holds
+        them, and a retroactive start never reaches over their other bindings). Off (default, owner decision 74): a person
+        may be on several tracks at once when each has its own evidence (a framed photo of them and they themselves)."""
+        self.reach_back, self.exclusive = bool(reach_back), bool(exclusive)
         self.tracks = {}       # track -> {first_ms, last_ms, prev_ms, who, from_ms, by, bound_before}; who: a person id
         self.closed = []       # finished intervals {track_id, who, from_ms, to_ms, by}
         self.released = {}     # person -> when their latest binding ended (the end of every earlier one, at the latest)
@@ -129,6 +132,9 @@ class TrackBindings:
     def holder(self, who):
         return next((track for track, state in self.tracks.items() if state['who'] == who), None)
 
+    def holders(self, who):
+        return [track for track, state in self.tracks.items() if state['who'] == who]
+
     def bind(self, track, who, ts, by, *, floor=None, **scores):
         """A ``person.bound`` event (a list, with the ``person.unbound`` events it caused), or None when the track is
         already ``who``'s."""
@@ -138,7 +144,7 @@ class TrackBindings:
         events = []
         if state['who'] is not None:     # the track's own face says someone else: not that person since the last proof
             events.append(self.unbind(track, ts, 'another_person', before=True, end_ms=state.get('confirmed_at')))
-        holder = self.holder(who)
+        holder = self.holder(who) if self.exclusive else None
         if holder is not None:      # one person, one track: the person leaves the track that holds them first
             events.append(self.unbind(holder, ts, 'another_track', before=True))
         # The first binding of a track reaches back to its first frame, but never to or before the end of the person's
@@ -148,7 +154,7 @@ class TrackBindings:
             # bound again: back to the end of the track's last binding (of anyone), within its segment; the person's
             # other bindings and a face of this track that said someone else still bound it below (released, floor)
             start = max(state['first_ms'], state['ended_ms'] + 1)
-        released = self.released.get(who)
+        released = self.released.get(who) if self.exclusive else None
         if released is not None and start <= released:
             start = released + 1
         if floor is not None and start <= floor:     # never back over a face of this track that said someone else
@@ -443,6 +449,10 @@ async def _embedded(embedder, crop):
     if embedder is None or crop is None:
         return None
     try:
+        if getattr(crop, 'pick', None):     # a person box's upper part (person_tracks): the worker picks its face,
+            found = embedder.embed_found(crop.image, crop.pick)      # the lane checks it is this person's
+            found = await found if hasattr(found, '__await__') else found
+            return None if found is None or not crop.accept(found[1]) else found[0]
         return await embed(embedder, crop)
     except ValueError:      # too small or unclear for the model
         return None
@@ -461,7 +471,7 @@ class PersonBinding:
                  body_every_ms=500, lost_ms=5000, continue_ms=1000, continue_iou=.3, body_reject=.6, session_size=32,
                  max_images=32, face_indices=MEDIAPIPE_FACE_POINTS, anonymous=True, scene_cuts=True,
                  appearance_across_cuts=False, switch_threshold=None, switch_after=2, scene_threshold=None,
-                 reject_after=1, reach_back=False, wait_for_scores=False):
+                 reject_after=1, reach_back=False, wait_for_scores=False, exclusive=False, concurrent_face=.5):
         """Without a face and a body model it binds nobody (no person can be enrolled into it either).
 
         ``anonymous``: every face that is nobody known yet starts a person of its own (P1, P2, ...), so everyone is
@@ -499,8 +509,14 @@ class PersonBinding:
                           session_size=session_size, max_images=max_images, face_indices=self.face_indices,
                           anonymous=anonymous, scene_cuts=scene_cuts, appearance_across_cuts=appearance_across_cuts,
                           switch_threshold=switch_threshold, switch_after=switch_after, scene_threshold=scene_threshold,
-                          reject_after=reject_after, reach_back=reach_back, wait_for_scores=wait_for_scores)
+                          reject_after=reject_after, reach_back=reach_back, wait_for_scores=wait_for_scores,
+                          exclusive=exclusive, concurrent_face=concurrent_face)
         self.wait_for_scores = bool(wait_for_scores)
+        # a second track takes a person another track in view holds only by its own face at least this (not by body):
+        # with 0.15 for every claim, other people of 관제탑 took 감스트 beside him (docs/measurements/upstream-identity)
+        self.concurrent_face = float(concurrent_face)
+        # one person on one track at a time (True), or on several when each has its own evidence (False, decision 74)
+        self.exclusive = bool(exclusive)
         self.reject_after = max(1, int(reject_after))
         self.reach_back = bool(reach_back)
         self.scene_threshold = None if scene_threshold is None else float(scene_threshold)
@@ -680,7 +696,7 @@ class PersonBinding:
 
     def reset(self):
         self._collect = getattr(self, '_collect', None)
-        self.bindings = TrackBindings(self.names, reach_back=self.reach_back)
+        self.bindings = TrackBindings(self.names, reach_back=self.reach_back, exclusive=self.exclusive)
         self._scores, self._poses, self._boxes = {}, {}, {}
         self._named, self._cut_ms, self._pending_cuts = [], None, []
         from .scene_cut import SceneCuts
@@ -912,7 +928,30 @@ class PersonBinding:
         # faces: rounds of claims; a track that loses a person may claim its next best person in the next round
         open_tracks = {track for track, scores in tracks.items() if scores.get('new_face') is not None}
         decided = set()
-        for _ in range(len(self.persons)):
+        if not self.exclusive:      # each track by its own face: two tracks may be one person (a photo of them, and them)
+            for track in sorted(open_tracks):
+                scores = tracks[track]
+                face, body = self._fresh(scores, 'face'), self._fresh(scores, 'body')
+                chosen = self._best(face, self.face_threshold)
+                if chosen is None:
+                    continue
+                name = chosen[0]
+                elsewhere = [other for other in bindings.holders(name) if other != track and other in tracks]
+                if elsewhere and bindings.who(track) != name and chosen[1] < self.concurrent_face:
+                    self.counts['concurrent_refused'] = self.counts.get('concurrent_refused', 0) + 1
+                    continue        # the person is on another track in view: a weak face does not make a second
+                if bindings.who(track) != name:
+                    events.append(bindings.bind(track, name, ts, 'face', floor=(scores.get('against') or {}).get(name),
+                                                face_score=face.get(name), body_score=body.get(name)))
+                bindings.tracks[track]['confirmed_ms'] = ts
+                bindings.confirm(track, scores.get('face_seen_ms', ts))
+                person = self._person(name)
+                if scores.get('face_embedding') is not None:
+                    person.add_face(scores['face_embedding'])
+                if body and scores.get('body_embedding') is not None:
+                    person.session.append(l2_normalize(scores['body_embedding']))
+                open_tracks.discard(track)
+        for _ in range(len(self.persons) if self.exclusive else 0):
             claims = {}
             for track in sorted(open_tracks):
                 face = {name: value for name, value in self._fresh(tracks[track], 'face').items()
@@ -956,14 +995,16 @@ class PersonBinding:
                 continue
             face, body = self._fresh(scores, 'face'), self._fresh(scores, 'body')
             chosen = self._best(body, self.body_threshold)
-            if chosen is None or bindings.holder(chosen[0]) is not None:
-                continue
+            if chosen is None or bindings.holder(chosen[0]) is not None and (
+                    self.exclusive or any(other in tracks for other in bindings.holders(chosen[0]))):
+                continue        # appearance alone never makes a second track of a person in view
             if face.get(chosen[0]) is not None and face[chosen[0]] < self.face_reject:
                 continue
             claims.setdefault(chosen[0], []).append(track)
         for name, claimants in claims.items():
-            winner = self._winner(name, claimants, candidates)
-            if winner is not None:
+            for winner in ([self._winner(name, claimants, candidates)] if self.exclusive else sorted(claimants)):
+                if winner is None:
+                    continue
                 scores = tracks[winner]
                 events.append(bindings.bind(winner, name, ts, 'body', floor=(scores.get('against') or {}).get(name),
                                             body_score=self._fresh(scores, 'body').get(name),
@@ -1039,10 +1080,9 @@ class PersonBinding:
         the person, and nothing of this frame says otherwise. A box where the person was is never proof on its own:
         faces decide, appearance only within the scene."""
         bindings = self.bindings
-        for person in self.persons:
-            holder = bindings.holder(person.key)
-            if holder is None or holder in candidates:
-                continue
+        for person, holder in [(person, holder) for person in self.persons for holder in bindings.holders(person.key)]:
+            if holder in candidates or bindings.tracks[holder].get('who') != person.key:
+                continue        # still in view (or it went to another track in this loop)
             last = bindings.tracks[holder]
             if ts - last['last_ms'] > self.continue_ms or not self._boxes.get(holder):
                 continue
@@ -1117,7 +1157,7 @@ class PersonBinding:
             spans += [(state['from_ms'], ts) for other, state in bindings.tracks.items()
                       if state['who'] == person and state.get('from_ms') is not None]
             if any(a <= high and low <= b for a, b in spans):
-                continue        # the person was on another track then
+                continue        # the person was on another track then (propagation by look alone never makes two)
             segment['bound'] = True
             self.counts['scene_propagated'] = self.counts.get('scene_propagated', 0) + 1
             if track in candidates:
@@ -1302,7 +1342,11 @@ class PersonBinding:
             self._boxes[track] = pose['bbox']
             self._request(track, pose, image, ts)
         if self.wait_for_scores:
+            import time
+            started = time.monotonic()
             await self._wait_scores()
+            if hasattr(self, 'lane_counts'):        # person_tracks: how long its frames waited for their scores
+                self.lane_counts['scores_wait_ms'] += 1000 * (time.monotonic() - started)
         flat = []
         for item in events:
             flat.extend(item if isinstance(item, list) else [item] if item else [])

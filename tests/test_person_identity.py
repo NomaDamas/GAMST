@@ -98,7 +98,7 @@ class ReferenceCheckTest(unittest.TestCase):
 
 class BindingDataTest(unittest.TestCase):
     def test_the_first_binding_reaches_back_to_the_track_start_and_a_later_one_does_not(self):
-        bindings = TrackBindings()
+        bindings = TrackBindings(exclusive=True)
         bindings.seen('t1', 1000)
         bindings.seen('t1', 4000)
         first = bindings.bind('t1', 'P', 5000, 'face', face_score=.8)
@@ -116,7 +116,7 @@ class BindingDataTest(unittest.TestCase):
         self.assertEqual(seen_intervals(intervals, 'P', 2000, 10000), [dict(track_id='t1', start_ms=2000, end_ms=8000)])
 
     def test_a_person_is_on_one_track_at_a_time_also_in_the_past(self):
-        bindings = TrackBindings()
+        bindings = TrackBindings(exclusive=True)
         bindings.seen('t1', 0)
         bindings.bind('t1', 'P', 500, 'face')
         bindings.seen('t2', 1000)                     # a second track of the same person starts while t1 still holds
@@ -133,7 +133,7 @@ class BindingDataTest(unittest.TestCase):
         self.assertEqual(appearance_defaults(None), APPEARANCE['osnet-ain'])
 
     def test_a_lost_track_ends_its_binding_at_its_last_frame(self):
-        bindings = TrackBindings()
+        bindings = TrackBindings(exclusive=True)
         bindings.seen('t', 0)
         bindings.bind('t', 'P', 100, 'face')
         bindings.seen('t', 900)
@@ -180,7 +180,8 @@ RAISE = {'rule': {'steps': [{'when': {'measure': {'height': ['left_wrist', 'left
 class PersonBindingTest(unittest.IsolatedAsyncioTestCase):
     def module(self, **options):
         from gamst.providers.person_binding import PersonBinding
-        options = dict(dict(anonymous=False, scene_cuts=False), **options)
+        # these tests are of one person on one track at a time (exclusive; decision 74 made it an option)
+        options = dict(dict(anonymous=False, scene_cuts=False, exclusive=True), **options)
         module = PersonBinding(Color('face'), Color('body'), face_threshold=.9, face_reject=.5, body_threshold=.95,
                                face_every_ms=0, body_every_ms=0, session='file:s', **options)
         module.set_references(dict(person=reference(face=3, name='P') | dict(face=[[0., 0., 1.]] * 3)))
@@ -751,7 +752,7 @@ def stripes(*parts):
 
 class OneTrackDataTest(unittest.TestCase):
     def test_a_handover_in_one_frame_leaves_no_instant_with_two_tracks(self):
-        bindings = TrackBindings()
+        bindings = TrackBindings(exclusive=True)
         events = []
         for ts in (0, 33, 66):
             bindings.seen('a', ts)
@@ -769,7 +770,7 @@ class OneTrackDataTest(unittest.TestCase):
         self.assertEqual(bindings.holder('P'), 'b')
 
     def test_a_late_retroactive_binding_never_reaches_over_an_earlier_one(self):
-        bindings, events = TrackBindings(), []
+        bindings, events = TrackBindings(exclusive=True), []
         bindings.seen('b', 0)                    # b is seen from the start, its face only much later
         bindings.seen('a', 500)
         events.append(bindings.bind('a', 'P', 500, 'face'))
@@ -817,7 +818,7 @@ class OneTrackModuleTest(PersonBindingTest):
         from gamst.providers.person_binding import PersonBinding
         module = PersonBinding(Color('face'), Color('body'), face_every_ms=0, body_every_ms=0, confirm_every_ms=0,
                                session='file:s', **dict(dict(face_threshold=.9, face_reject=.5, body_threshold=.95,
-                                                             anonymous=False, scene_cuts=False), **options))
+                                                             anonymous=False, scene_cuts=False, exclusive=True), **options))
         module.set_references(dict(person=reference(name='P') | dict(face=[[0., 0., 1.]] * 3)))
         return module
 
@@ -938,7 +939,7 @@ class EveryoneTest(PersonBindingTest):
         from gamst.providers.person_binding import PersonBinding
         return PersonBinding(Color('face'), Color('body'), face_threshold=.9, face_reject=.5, body_threshold=.95,
                              face_every_ms=0, body_every_ms=0, confirm_every_ms=0, session='file:s',
-                             **dict(dict(scene_cuts=False), **options))
+                             **dict(dict(scene_cuts=False, exclusive=True), **options))
 
     async def test_everyone_gets_a_person_id_and_keeps_it_when_they_come_back(self):
         module, events = self.everyone(), []

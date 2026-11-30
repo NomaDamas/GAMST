@@ -27,8 +27,15 @@ TRACK_LOST_MS = 10000    # a track not seen this long is finished
 MAX_EVENTS_KEPT = 4096   # event times kept for the retroactive by_who
 CONTINUE_IOU = .5        # an untracked pose continues the track it overlaps this much in the frame before
 UNTRACKED = 'untracked'
+INHERIT_MS = 200         # a new track inherits the open window of a track last seen at most this long ago (one body)
 FIRST_SEEN_MS = 5000     # a track unseen this long starts again (the person binding's lost_ms): who is kept of two
                          # duplicate tracks of one body is the one seen first, the same choice as the binding's
+
+
+def _open(counter):
+    """A counter inside a movement: a match window open, an ordered rule past its first step, or a match waiting for its
+    examples."""
+    return bool(counter._inside or getattr(counter, '_step', 0) or getattr(counter, '_pending', None))
 
 
 class TrackExemplar(ExemplarEvents):
@@ -45,8 +52,10 @@ class TrackExemplar(ExemplarEvents):
             devices=('cpu',), license='Apache-2.0')
         self._options = dict(options)
         self._binding_events, self._forked, self._namespace = [], False, None
+        self._upstream_who = {}     # track -> (who, person id) the upstream lane gave with its last pose
         self.bindings = TrackBindings()
         self._first_seen, self._last_seen, self.duplicates = {}, {}, 0     # duplicate boxes of one body: not counted
+        self.inherited = 0      # open windows a new track id took over (one body, its id changed inside a movement)
 
     def _clear(self):
         super()._clear()
@@ -79,6 +88,10 @@ class TrackExemplar(ExemplarEvents):
 
     def _track_name(self, pose, ts, index):
         track = pose.get('track_id') or f'frame:{ts}:{index}'
+        if pose.get('track_scope') == 'run' and pose.get('track_id'):
+            # a track of the upstream person-track lane: the same id in every lane (L1, each L2 interval, post)
+            self._upstream_who[track] = (pose.get('who'), pose.get('person_id'))
+            return track
         if self._forked:
             self._namespace = ts if self._namespace is None else self._namespace
             track = f'{track}@{self._namespace}'
@@ -146,6 +159,19 @@ class TrackExemplar(ExemplarEvents):
         self.duplicates += len(doubles)
         return {track: pose for track, pose in found.items() if track not in doubles}
 
+    def _open_window(self, track, pose, before, present):
+        """The track whose open counting window a new track takes over: one inside a movement, gone from this frame,
+        seen at most ``INHERIT_MS`` ago, whose box the new one continues (:func:`gamst.providers.person_tracks.continues`:
+        a box that changed shape, not IoU), and the only such one."""
+        from .person_tracks import _box, continues
+        if not pose.get('bbox'):
+            return None
+        found = [old for old, counter in self._tracks.items()
+                 if old not in present and _open(counter) and old in before and before[old]
+                 and self._frame_ms - getattr(counter, '_seen_ms', -10 ** 9) <= INHERIT_MS
+                 and continues(_box(pose['bbox']), _box(before[old])) is not None]
+        return found[0] if len(found) == 1 else None
+
     def _feed(self, counter, pose, ts):
         if self.rule is not None and self.rule.needs_joints:
             return counter.process(InputFrame(PrivatePoses([pose]), 'video', ts))
@@ -157,11 +183,16 @@ class TrackExemplar(ExemplarEvents):
 
     def _tagged(self, track, events):
         tagged = []
+        upstream = self._upstream_who.get(track)
         for item in events:
-            who = self.bindings.who(track) or UNKNOWN
+            who = self.bindings.who(track)
             person = (self.bindings.tracks.get(track) or {}).get('person_id')
+            if who is None and upstream is not None and upstream[0] not in (None, UNKNOWN):
+                who, person = upstream      # an L2 fork reads no binding records: who the upstream lane says now
+            who = who or UNKNOWN
             item = dict(item, track_id=track, who=who, track_index=item.get('index'), **({'person_id': person}
-                                                                                          if person else {}))
+                                                                                          if person else {}),
+                        **({'track_scope': 'run'} if upstream is not None else {}))
             if item['event'] == 'exemplar.matched':
                 self._count += 1
                 self._counted.append((track, item['end_ms']))
@@ -215,10 +246,17 @@ class TrackExemplar(ExemplarEvents):
                 return said or None
             ts, events, distances = frame.timestamp_ms, [], []
             self._frame_ms = ts
-            for track, pose in self._tracked(poses).items():
+            before = dict(getattr(self, '_boxes', {}))      # the frame before's boxes, by track
+            tracked = self._tracked(poses)
+            for track, pose in tracked.items():
                 counter = self._tracks.get(track)
                 if counter is None:
-                    counter = self._tracks[track] = self._counter()
+                    heir = self._open_window(track, pose, before, tracked)
+                    if heir is not None:    # one body whose track id changed inside a movement: it is counted once
+                        counter = self._tracks[track] = self._tracks.pop(heir)
+                        self.inherited += 1
+                    else:
+                        counter = self._tracks[track] = self._counter()
                 counter._seen_ms = ts
                 out = self._feed(counter, pose, ts)
                 for item in out if isinstance(out, list) else [out] if out else []:
@@ -250,12 +288,14 @@ class TrackExemplar(ExemplarEvents):
         with self._lock:
             super().reset()
             self.bindings, self._binding_events, self._namespace = TrackBindings(), [], None
+            self._upstream_who = {}
             self._first_seen, self._last_seen = {}, {}
 
     def status(self):
         counts = self.by_who()
         return dict(super().status(), count=counts.get(self.wanted, 0) if self.wanted else sum(counts.values()),
-                    tracks=len(self._tracks), who=self.wanted, per_track=True, duplicates=self.duplicates)
+                    tracks=len(self._tracks), who=self.wanted, per_track=True, duplicates=self.duplicates,
+                    inherited=self.inherited)
 
 
 def reads_bindings(options):
