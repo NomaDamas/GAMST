@@ -14,6 +14,11 @@ from gamst.recipes.compose import compose, validate_request
 
 from test_compose_recipe import Files
 
+try:
+    import cv2  # noqa: F401     (the run reads a video file's frame rate)
+except ImportError:
+    cv2 = None
+
 MAC = dict(os='darwin', arch='arm64', accelerator='mps', tier='apple-mps')
 CUDA = dict(os='linux', arch='x86_64', accelerator='cuda', tier='cuda-ge24gb')
 
@@ -96,6 +101,7 @@ class Identity(unittest.TestCase):
         self.assertEqual((cpu['chose'], cpu['by']), ('cpu', 'set'))
 
 
+@unittest.skipIf(cv2 is None, 'opencv is needed to read the video file')
 class Run(Files, unittest.TestCase):
     def prepare(self, *argv):
         with open(os.devnull, 'w') as out:
@@ -155,6 +161,7 @@ class Compose(Files, unittest.TestCase):
         self.assertIn('auto: timing=post', why['identity']['why'])
         self.assertEqual(chose(result['resolved'])['identity'], 'lanes')
 
+    @unittest.skipIf(cv2 is None, 'opencv is needed to read the video file')
     def test_set_and_resources_reach_the_saved_recipe_and_the_run(self):
         out = self.folder / 'out' / 'shotgun.json'
         request = self.shotgun(name='shotgun', set=['person_binding.identity=upstream', 'person_binding.exclusive=true',
