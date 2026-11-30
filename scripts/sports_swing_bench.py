@@ -103,7 +103,7 @@ def one(group, items, args, extra):
     started = time.monotonic()
     code = subprocess.call([sys.executable, '-c', RUN, 'run', 'swing', '--stack', args.stack, '--timing', args.timing,
                             '--video', str(video), '--exemplar', str(example), '--headless', '--store', str(out / 'run.db'),
-                            '--report', str(out / 'report.json'), *extra],
+                            '--report', str(out / 'report.json'), '--without', 'onsets', *extra],   # no sound track
                            stdout=open(out / 'run.log', 'w'), stderr=subprocess.STDOUT)
     wall = time.monotonic() - started
     report = json.loads((out / 'report.json').read_text()) if (out / 'report.json').exists() else {}
