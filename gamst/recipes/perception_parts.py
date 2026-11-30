@@ -676,11 +676,23 @@ async def _person_tracks(options, context):
         if key in pose:
             config[key] = pose[key]
     config.update(detector_only=True, det_every_ms=0, max_poses=int(options.get('max_poses', pose.get('max_poses', 4))))
-    detector = await _open('RemoteRTMW', (config, python, profile))
+    thread = None
+    if options.get('own_thread', True):      # its own event loop: its workers are opened there (gamst/lane_thread.py)
+        from ..lane_thread import LaneThread
+        thread = LaneThread(f"gamst-{options['name']}")
+
+    async def opened():
+        detector = await _open('RemoteRTMW', (config, python, profile))
+        try:
+            return (detector, *await _identity_models(options, context))
+        except BaseException:
+            await detector.close()
+            raise
     try:
-        face, body, references, arguments = await _identity_models(options, context)
+        detector, face, body, references, arguments = await (thread.run(opened()) if thread else opened())
     except BaseException:
-        await detector.close()
+        if thread is not None:
+            thread.stop()
         raise
     for name in ('adaptive', 'wait_below_ms', 'slow_above_ms', 'detect_slow_above_ms', 'catch_up_lead_ms',
                  'catch_up_cap_ms'):
@@ -691,7 +703,7 @@ async def _person_tracks(options, context):
         arguments['catch_up_cap_ms'] = int(options['catch_up'].get('max_lookback_ms', 15000))
     module = PersonTracks(face, body, detector=detector, det_every_ms=int(options.get('det_every_ms', 500)),
                           max_poses=int(options.get('max_poses', 4)), references=references,
-                          session=context.get('session'), **arguments)
+                          session=context.get('session'), thread=thread, **arguments)
     if getattr(face, 'face_input', 'aligned') != 'region':
         context.setdefault('notes', {})['person_tracks'] = (
             'the face model has no face detector (face_input aligned): faces are not found in person boxes; '

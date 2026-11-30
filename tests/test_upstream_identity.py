@@ -329,10 +329,13 @@ class UpstreamPoseOutputTest(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(HAS_CV, 'needs numpy and opencv')
 class UpstreamLanesTest(unittest.IsolatedAsyncioTestCase):
-    async def run_lanes(self, slow, *, pose_catch=None, tracks_slowdown=None, tracks_catch=None, frames=150, lead_ms=2500):
+    async def run_lanes(self, slow, *, pose_catch=None, tracks_slowdown=None, tracks_catch=None, frames=150, lead_ms=2500,
+                        own_thread=False):
+        from gamst.lane_thread import LaneThread
         async with Gamst(consent=True) as human:
             pipeline, camera = Pipeline(human, 'live'), Camera(frames)
-            tracks = tracks_module(catch_up_lead_ms=lead_ms, catch_up_cap_ms=(tracks_catch or {}).get('max_lookback_ms', 15000))
+            tracks = tracks_module(catch_up_lead_ms=lead_ms, catch_up_cap_ms=(tracks_catch or {}).get('max_lookback_ms', 15000),
+                                   thread=LaneThread('test-upstream') if own_thread else None)
             remote = Remote(slow=slow)
             pose = pose_module(tracks.table, remote)
             pipeline.add_input('camera', camera)
@@ -369,6 +372,15 @@ class UpstreamLanesTest(unittest.IsolatedAsyncioTestCase):
         from gamst.providers.rtmw_pose import RTMWPosePlugin
         crop = RTMWPosePlugin._crop_box(None, dict(box=tuple(round(value, 6) for value in BOX)))
         self.assertEqual(crops, {crop})        # every lane cropped the upstream box, the same way
+
+    async def test_the_upstream_lane_on_its_own_thread_gives_every_lane_the_same_tracks_and_who(self):
+        from gamst.providers.person_binding import intervals_of, resolve
+        status, events, bindings, tracks, remote = await self.run_lanes(range(20, 45), own_thread=True)
+        self.assertTrue(status['modules']['person_tracks']['state']['upstream']['own_thread'])
+        self.assertTrue(status['modules']['pose']['catch_up']['todos'])
+        self.assertEqual({event['track_id'] for event in events}, set(tracks.bindings.tracks))
+        self.assertEqual({resolve(event, intervals_of(bindings)) for event in events}, {'P'})
+        self.assertIsNone(tracks.thread)                    # closed with the pipeline: its thread stopped
 
     async def test_no_l2_while_the_pose_lane_keeps_up(self):
         status, events, _, _, _ = await self.run_lanes(())
@@ -488,6 +500,105 @@ class BudgetTest(unittest.TestCase):
         found = asyncio.run(run())
         self.assertIn('cpu_share', found)
         self.assertIn('threads_per_cpu_session', found)
+
+
+# ---------------------------------------------------------------- one track across a change of box shape
+
+class ShapeTest(unittest.TestCase):
+    def test_a_moved_box_never_grows_beyond_its_detection(self):
+        from gamst.providers.person_tracks import bounded
+        size, box = (.2, .6), (.4, .2, .6, .8)
+        for _ in range(15):          # the flow scaled the box by 1.1 on every frame between two detections
+            cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+            w, h = (box[2] - box[0]) * 1.1, (box[3] - box[1]) * 1.1
+            box = bounded((cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), size)
+        self.assertAlmostEqual(box[2] - box[0], .22)
+        self.assertAlmostEqual(box[3] - box[1], .66)
+
+    def test_a_wide_and_a_narrow_box_of_one_body_continue_and_two_people_side_by_side_do_not(self):
+        from gamst.providers.person_tracks import continues
+        wide, narrow = (.19, .11, .97, .99), (.51, .31, .72, .99)        # 관제탑 81.9 s / 82.0 s (arms spread, then not)
+        self.assertIsNotNone(continues(narrow, wide))
+        self.assertIsNotNone(continues(wide, narrow))
+        left, right = (.10, .20, .35, .95), (.40, .20, .65, .95)
+        self.assertIsNone(continues(right, left))                           # beside, not inside
+        self.assertIsNone(continues((.5, .05, .7, .35), (.45, .3, .75, .98)))   # inside but at another height
+
+
+class Shapes:
+    """A detector double: the one person's box alternates wide and narrow at every detection; a second person stands
+    at the right all along."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def detect(self, image, ts=0):
+        self.calls += 1
+        person = (.05, .1, .6, .95) if self.calls % 2 else (.2, .25, .4, .95)
+        return [person, (.7, .2, .9, .95)]
+
+
+@unittest.skipUnless(HAS_CV, 'needs numpy and opencv')
+class ShapeTracksTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_box_that_changes_shape_keeps_its_track_id(self):
+        from gamst.providers.person_tracks import PersonTracks
+        module = PersonTracks(Color('face'), Color('body'), detector=Shapes(), det_every_ms=0, anonymous=False,
+                              scene_cuts=False, adaptive=False, session='file:s')
+        image = np.zeros((400, 400, 3), np.uint8)
+        ids = []
+        for index in range(8):
+            value = await module.process(InputFrame(image, 'video', 1000 + 100 * index))
+            ids.append(sorted(entry['track_id'] for entry in value['tracks']))
+        self.assertEqual(len({tuple(item) for item in ids}), 1, ids)            # the same two ids on every frame
+        self.assertGreaterEqual(module.counts['shape_continuations'], 3)
+
+    async def test_two_lost_tracks_for_one_new_box_is_no_continuation(self):
+        from gamst.providers.person_tracks import PersonTracks
+
+        class Two:
+            def __init__(self):
+                self.calls = 0
+
+            async def detect(self, image, ts=0):
+                self.calls += 1                    # two narrow people, then one wide box over both
+                return [(.2, .2, .35, .95), (.45, .2, .6, .95)] if self.calls == 1 else [(.15, .15, .65, .95)]
+        module = PersonTracks(None, None, detector=Two(), det_every_ms=0, adaptive=False, scene_cuts=False,
+                              session='file:s')
+        image = np.zeros((400, 400, 3), np.uint8)
+        first = await module.process(InputFrame(image, 'video', 1000))
+        second = await module.process(InputFrame(image, 'video', 1100))
+        before = {entry['track_id'] for entry in first['tracks']}
+        self.assertTrue({entry['track_id'] for entry in second['tracks']}.isdisjoint(before))
+        self.assertEqual(module.counts.get('shape_continuations', 0), 0)
+        self.assertGreaterEqual(module.counts.get('shape_ambiguous', 0), 1)
+
+
+class InheritTest(unittest.TestCase):
+    UP_DOWN = {'rule': {'steps': [
+        {'when': {'measure': {'height': ['left_wrist', 'left_shoulder']}, 'op': 'gt', 'value': .5}, 'hold_ms': 0},
+        {'when': {'measure': {'height': ['left_wrist', 'left_shoulder']}, 'op': 'lt', 'value': -.5}, 'within_ms': 1000}]},
+        'label': 'up-down'}
+
+    def run_tracks(self, second_x):
+        import argparse
+        from gamst.private_payload import PrivatePoses
+        from gamst.providers.track_exemplar import TrackExemplar
+        from tests.test_person_identity import person
+        module = TrackExemplar(reference='exemplar', min_hold_ms=0)
+        module.bind(argparse.Namespace(references=dict(exemplar=dict(kind='exemplar', value=self.UP_DOWN, label='x'))))
+        matched = []
+        for ts, poses in ((0, [person(.25, 'a')]), (100, [person(.25, 'a', wrist_up=True)]),
+                          (200, [person(second_x, 'c')]), (300, [person(second_x, 'c')])):
+            value = module.process(InputFrame(PrivatePoses(poses), 'video', ts))
+            matched += [item for item in (value or {}).get('events') or () if item['event'] == 'exemplar.matched']
+        return module, matched
+
+    def test_a_new_track_id_inside_a_movement_takes_over_its_open_window_and_counts_it_once(self):
+        module, matched = self.run_tracks(.25)
+        self.assertEqual([item['track_id'] for item in matched], ['c'])
+        self.assertEqual(module.inherited, 1)
+        module, matched = self.run_tracks(.75)                  # elsewhere: another body, nothing is taken over
+        self.assertEqual((matched, module.inherited), ([], 0))
 
 
 if __name__ == '__main__':

@@ -52,6 +52,7 @@ share how identity is decided by construction; they differ only where the realti
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections import deque
 
@@ -63,6 +64,9 @@ FLOW_WIDTH = 640                   # optical flow on the frame scaled to at most
 FLOW_GRID = 8                      # points per side of the grid in each box
 FLOW_MIN_POINTS = 6                # fewer good points: the box is not followed (until the next detection)
 FLOW_MAX_FB_PX = 2.                # forward-backward error of a good point, in pixels of the scaled frame
+FLOW_SIZE_BOUND = (.9, 1.1)        # a moved box's width and height stay within this of its last detection's
+CONTINUE_OVERLAP = .7              # a new detection continues a lost track: the narrower box this much inside the other
+CONTINUE_VERTICAL = .6             # ... their vertical extents overlapping this much (of the union)
 
 
 # ---------------------------------------------------------------- the boxes of every frame, shared by every lane
@@ -78,9 +82,13 @@ class TrackTable:
         self.counts = dict(written=0, read=0, waited=0, wait_ms=0., missing=0, pruned=0, filled_late=0, failed=0,
                            timeouts=0)
         self._writes = 0
+        self._lock = threading.RLock()      # written on the upstream lane's thread, read on the Pipeline's
 
     def put(self, ts, entries, *, live=True):
-        ts = int(ts)
+        with self._lock:
+            self._put(int(ts), entries, live)
+
+    def _put(self, ts, entries, live):
         self.frames[ts] = tuple(entries)
         self.counts['written'] += 1
         if not live:
@@ -98,24 +106,28 @@ class TrackTable:
 
     def failed(self, ts):
         """The live lane failed on frame ``ts``: it has no tracks (readers are not left waiting for it)."""
-        self.counts['failed'] += 1
-        self.newest = int(ts) if self.newest is None else max(self.newest, int(ts))
-        self._wake()
+        with self._lock:
+            self.counts['failed'] += 1
+            self.newest = int(ts) if self.newest is None else max(self.newest, int(ts))
+            self._wake()
 
     def hold(self, low, high):
         """A catch-up worker will write ``[low, high]``: readers wait for it there."""
-        self.holds.append((int(low), int(high)))
+        with self._lock:
+            self.holds.append((int(low), int(high)))
 
     def release(self, low, high):
         """The worker is done (or failed): what it did not write is None."""
-        if (int(low), int(high)) in self.holds:
-            self.holds.remove((int(low), int(high)))
-        self._wake()
+        with self._lock:
+            if (int(low), int(high)) in self.holds:
+                self.holds.remove((int(low), int(high)))
+            self._wake()
 
     def end(self):
         """The input ended: nothing more will be written."""
-        self.ended = True
-        self._wake()
+        with self._lock:
+            self.ended = True
+            self._wake()
 
     def _settled(self, ts):
         if ts in self.frames:
@@ -129,21 +141,22 @@ class TrackTable:
             value = self.frames.get(ts)
             if value is None:
                 self.counts['missing'] += 1
+            from ..lane_thread import settle
             for future in self.waiters.pop(ts):
-                if not future.done():
-                    future.set_result(value)
+                settle(future, value)       # a reader's future, on the reader's loop
 
     async def get(self, ts):
         """The entries of frame ``ts`` (a tuple of dicts), waited for; None when that frame has no tracks at all."""
         ts = int(ts)
-        self.counts['read'] += 1
-        if ts in self.frames:
-            return self.frames[ts]
-        if self._settled(ts):
-            self.counts['missing'] += 1
-            return None
-        future = asyncio.get_running_loop().create_future()
-        self.waiters.setdefault(ts, []).append(future)
+        with self._lock:
+            self.counts['read'] += 1
+            if ts in self.frames:
+                return self.frames[ts]
+            if self._settled(ts):
+                self.counts['missing'] += 1
+                return None
+            future = asyncio.get_running_loop().create_future()
+            self.waiters.setdefault(ts, []).append(future)
         started = time.monotonic()
         try:
             value = await asyncio.wait_for(asyncio.shield(future), self.wait_s)
@@ -162,7 +175,7 @@ class TrackTable:
             state = bindings.tracks.get(track)
             if state is not None and state.get('who') is not None and (state.get('from_ms') or 0) <= ts:
                 return bindings.name(state['who']), state['who'] if state['who'] in bindings.names else None
-            for item in reversed(bindings.closed):
+            for item in reversed(list(bindings.closed)):
                 if item['track_id'] == track and item['from_ms'] <= ts <= item['to_ms']:
                     return bindings.name(item['who']), item['who'] if item['who'] in bindings.names else None
         return UNKNOWN, None
@@ -264,6 +277,34 @@ def head_cost(face, bbox):
     return abs(fx - (x + w / 2)) / w + abs(fy - (y + .2 * upper)) / upper
 
 
+def bounded(box, size, bound=FLOW_SIZE_BOUND):
+    """A moved box whose width and height stay within ``bound`` of its last detection's ``size`` (about its centre): the
+    flow's per-frame scale compounds over the frames between detections (1.1 a frame is 4x in 15 frames), and a box grown
+    over a neighbour lost its track at the next detection (lesson 150)."""
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    width = min(max(box[2] - box[0], size[0] * bound[0]), size[0] * bound[1])
+    height = min(max(box[3] - box[1], size[1] * bound[0]), size[1] * bound[1])
+    return (max(0., cx - width / 2), max(0., cy - height / 2), min(1., cx + width / 2), min(1., cy + height / 2))
+
+
+def continues(new, old, *, overlap=CONTINUE_OVERLAP, vertical=CONTINUE_VERTICAL):
+    """Whether a new detection (normalized x0, y0, x1, y1) can be a lost track's person whose box changed shape (arms
+    spread: wide, then narrow): the narrower box lies at least ``overlap`` of its width inside the wider one, its centre
+    inside it, and their vertical extents overlap at least ``vertical``. The whole box's IoU is not asked (a wide and a
+    narrow box of one body overlap little). Returns the cost (centre distance over the narrower width), or None."""
+    narrow, wide = (new, old) if new[2] - new[0] <= old[2] - old[0] else (old, new)
+    width = narrow[2] - narrow[0]
+    if width <= 0:
+        return None
+    inside = max(0., min(narrow[2], wide[2]) - max(narrow[0], wide[0])) / width
+    centre = (narrow[0] + narrow[2]) / 2
+    union = max(new[3], old[3]) - min(new[1], old[1])
+    shared = max(0., min(new[3], old[3]) - max(new[1], old[1]))
+    if inside < overlap or not wide[0] <= centre <= wide[2] or not union or shared / union < vertical:
+        return None
+    return abs(centre - (wide[0] + wide[2]) / 2) / width
+
+
 def box_head_region(image, bbox, *, max_px=640, min_px=24):
     """The upper part of a person box, for a face detector that picks the face nearest where the box's head would be
     (``face_detect.pick_upper``): the box's width (5 % more each side) and, from 5 % of the box height above its top, as
@@ -338,7 +379,7 @@ class PersonTracks(PersonBinding):
 
     def __init__(self, face=None, body=None, *, detector=None, det_every_ms=500, max_poses=4, adaptive=True,
                  wait_below_ms=300, slow_above_ms=1000, detect_slow_above_ms=2000, catch_up_lead_ms=2500,
-                 catch_up_cap_ms=15000, table=None, flow=None, **options):
+                 catch_up_cap_ms=15000, table=None, flow=None, thread=None, **options):
         """``detector``: a client with ``detect(image, ts)`` -> normalized boxes (``RemoteRTMW`` of a ``detector_only``
         worker); None: no person is ever found. ``options``: :class:`PersonBinding`'s. ``adaptive`` (realtime): the
         waits and cadences follow how far behind the lane is (module docstring); ``wait_for_scores`` (post) waits on
@@ -359,6 +400,7 @@ class PersonTracks(PersonBinding):
                                 max_lag_ms=0, busy_ms=0., lag_ms=deque(maxlen=4096), first_ms=None, last_ms=None,
                                 jumps=0, detect_ms=0., flow_ms=0., track_ms=0., binding_ms=0., scores_wait_ms=0.)
         self._pipeline, self._owned, self._stream = None, None, None
+        self.thread = thread    # a LaneThread: this lane (and its workers) on an event loop of its own
         self._face_confirmed = {}        # person id -> the last frame a face confirmed them (catch_up_from)
         super().__init__(face, body, **options)
         self._base = dict(face_every_ms=self.face_every_ms, body_every_ms=self.body_every_ms,
@@ -381,6 +423,7 @@ class PersonTracks(PersonBinding):
         from ..tracking import create_tracker
         self.tracker = create_tracker('ocsort')
         self._boxes_now, self._detected_ms, self._gray = [], None, None
+        self._sizes, self._last_emitted, self._seen_ids = [], {}, set()
         self.flow.reset()
 
     def fork(self):
@@ -392,6 +435,7 @@ class PersonTracks(PersonBinding):
         twin.persons, twin.names, twin._ids, twin._values = self.persons, self.names, self._ids, self._values
         twin.bindings.names = self.names
         twin._pipeline = self._pipeline
+        twin.thread = self.thread
         return twin
 
     def snapshot(self):
@@ -489,20 +533,32 @@ class PersonTracks(PersonBinding):
             self.lane_counts['detect_ms'] += 1000 * (time.monotonic() - started)
             self._detected_ms = ts
             self.lane_counts['detections'] += 1
-            boxes = [tuple(box) for box in found][:self.max_poses]
+            boxes = [tuple(float(value) for value in box) for box in found][:self.max_poses]
             self._boxes_now = boxes
+            self._sizes = [(box[2] - box[0], box[3] - box[1]) for box in boxes]
             return boxes, True
         started = time.monotonic()
-        moved = [box for box in self.flow.move(previous, gray, self._boxes_now) if box is not None]
+        moved, sizes = [], []
+        for box, size in zip(self.flow.move(previous, gray, self._boxes_now), self._sizes):
+            if box is not None:
+                moved.append(bounded(box, size))
+                sizes.append(size)
         self.lane_counts['flow_ms'] += 1000 * (time.monotonic() - started)
-        self._boxes_now = moved
+        self._boxes_now, self._sizes = moved, sizes
         return moved, False
 
-    def _associate(self, boxes, ts, subject):
-        """Track ids of this frame's boxes (OC-SORT, as pose.associate): a box the tracker is unsure of has none."""
+    async def _associate(self, boxes, ts, subject, image=None, detected=False):
+        """Track ids of this frame's boxes (OC-SORT, as pose.associate): a box the tracker is unsure of has none. On a
+        detection frame a new id for a box that continues a track lost on this very frame (its shape changed:
+        :func:`continues`, one to one, unambiguous, and the appearance not against it) takes that track's id instead."""
         stream = f'{subject}:body' + (f':{self._stream}' if self._stream else '')
         normalized = [_bbox(box) for box in boxes]
         tracks = self.tracker.update(normalized, ts, stream_id=stream)
+        if detected and self._last_emitted:
+            tracks = await self._continue_shapes(tracks, stream, image)
+        visible = {track['track_id']: _box(track['bbox']) for track in tracks if track['visible']}
+        self._seen_ids |= set(visible)
+        self._last_emitted = visible
         found = []
         for box, bbox in zip(boxes, normalized):
             candidates = [track for track in tracks if track['visible'] and track['bbox'] == bbox]
@@ -516,6 +572,8 @@ class PersonTracks(PersonBinding):
         """One camera frame: its boxes and track ids (written to the table), then who each track is."""
         if frame.modality != 'video' or not hasattr(frame.data, 'shape'):
             return None
+        if self.thread is not None and not self.thread.here():
+            return await self.thread.run(self.process(frame))
         try:
             return await self._process(frame)
         except Exception:
@@ -542,7 +600,7 @@ class PersonTracks(PersonBinding):
                 self._pending_cuts.append(cut)
         boxes, detected = await self._find(image, ts, slow_detection)
         started = time.monotonic()
-        tracked = self._associate(boxes, ts, frame.subject_id)
+        tracked = await self._associate(boxes, ts, frame.subject_id, image, detected)
         counts['track_ms'] += 1000 * (time.monotonic() - started)
         poses = [dict(frame_pose_index=index, bbox=bbox, keypoint_set='box', landmarks=[], track_id=track,
                       image_width=int(image.shape[1]), image_height=int(image.shape[0]))
@@ -562,6 +620,83 @@ class PersonTracks(PersonBinding):
                 entry['detected'] = detected
         counts['busy_ms'] += 1000 * (time.monotonic() - started)
         return value
+
+    async def _continue_shapes(self, tracks, stream, image):
+        """Renames a new OC-SORT track to the lost track its box continues (see :meth:`_associate`)."""
+        visible = {track['track_id']: _box(track['bbox']) for track in tracks if track['visible']}
+        new = [key for key in visible if key not in self._seen_ids]
+        lost = [key for key in self._last_emitted if key not in visible]
+        pairs = [(cost, fresh, old) for fresh in new for old in lost
+                 if (cost := continues(visible[fresh], self._last_emitted[old])) is not None]
+        renames = {}
+        for cost, fresh, old in sorted(pairs):
+            rivals = [item for item in pairs if (item[1] == fresh) != (item[2] == old)]
+            if fresh in renames or old in renames.values() or len(rivals):
+                if rivals:
+                    self.counts['shape_ambiguous'] = self.counts.get('shape_ambiguous', 0) + 1
+                continue
+            if not await self._looks_alike(old, visible[fresh], image):
+                self.counts['shape_appearance_differs'] = self.counts.get('shape_appearance_differs', 0) + 1
+                continue
+            renames[fresh] = old
+        if not renames:
+            return tracks
+        state = self.tracker._streams.get(stream) or {}
+        for fresh, old in renames.items():
+            moved = (state.get('tracks') or {}).pop(fresh, None)
+            if moved is not None:
+                state['tracks'].pop(old, None)
+                moved.track_id = old
+                state['tracks'][old] = moved
+            self.counts['shape_continuations'] = self.counts.get('shape_continuations', 0) + 1
+        return [dict(track, track_id=renames.get(track['track_id'], track['track_id'])) for track in tracks
+                if track['track_id'] not in renames.values() or track['track_id'] in visible]
+
+    async def _looks_alike(self, old, box, image):
+        """The new box's whole-body appearance against the lost track's recent look (``_watch_look``): not clearly
+        someone else (at least ``switch_threshold``). No look kept, or no body model: geometry decides."""
+        look = (self._scores.get(old) or {}).get('look')
+        if not look or self.body is None or image is None:
+            return True
+        from .person_match import body_crop
+        from .speaker_verify import centroid, cosine, embed
+        crop = body_crop(image, _bbox(box))
+        if crop is None:
+            return True
+        try:
+            embedding = await embed(self.body, crop)
+        except ValueError:
+            return True
+        return cosine(embedding, centroid(look)) >= self.switch_threshold
+
+    async def collect(self, seconds, *, every_ms=200):
+        if self.thread is not None and not self.thread.here():
+            return await self.thread.run(self.collect(seconds, every_ms=every_ms))
+        return await super().collect(seconds, every_ms=every_ms)
+
+    async def close(self):
+        """The face and body models (the binding's), the detector, and the lane's own thread."""
+        if getattr(self, '_shares_models', False):
+            return
+        thread, self.thread = self.thread, None
+        try:
+            if thread is not None and not thread.closed:
+                await thread.run(self._close_models())
+            else:
+                await self._close_models()
+        finally:
+            if thread is not None:
+                thread.stop()
+
+    async def _close_models(self):
+        await PersonBinding.close(self)
+        close = getattr(self.detector, 'close', None)
+        try:
+            value = close() if callable(close) else None
+            if hasattr(value, '__await__'):
+                await value
+        except RuntimeError:
+            pass
 
     def _track(self, pose, ts, index):
         # track ids are this lane's own (a fork's stream is named apart, l2.<ms>): never renamed
@@ -583,8 +718,9 @@ class PersonTracks(PersonBinding):
                       real_time_factor=round(counts['busy_ms'] / span, 3) if span else None,
                       lag_ms=dict(p50=lags[len(lags) // 2], p95=lags[min(len(lags) - 1, int(.95 * len(lags)))],
                                   max=lags[-1]) if lags else None)
+        counts['own_thread'] = self.thread is not None
         return dict(super().status(), upstream=counts, flow=dict(self.flow.counts), table=self.table.status(),
                     policy=dict(self._upstream, face_every_ms=self._base['face_every_ms'] if self._base else None))
 
 
-__all__ = ['CAPABILITY', 'FlowBoxes', 'PersonTracks', 'TrackTable', 'box_head_region', 'head_cost']
+__all__ = ['CAPABILITY', 'FlowBoxes', 'PersonTracks', 'TrackTable', 'bounded', 'box_head_region', 'continues', 'head_cost']
