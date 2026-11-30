@@ -265,8 +265,9 @@ def with_identity(recipe, mode='upstream'):
         if item is pose:
             catch = dict(pose_catch, sustain_ms=pose_catch.get('sustain_ms', 1000))   # L2 on a real backlog only
             modules.append(tracks)
-            modules.append(dict({key: value for key, value in pose.items() if key != 'det_every_ms'}, tracks=name,
-                                catch_up=catch, upstream_boxes=True))
+            # det_every_ms stays on the pose item too: its worker does not detect then, but choose_pose's measured
+            # rate counts the detector at that interval (it runs upstream on the same GPU)
+            modules.append(dict(pose, tracks=name, catch_up=catch, upstream_boxes=True))
             continue
         changed = dict(item)
         for key in ('consumes', 'consumes_optional'):

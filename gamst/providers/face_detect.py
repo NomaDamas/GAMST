@@ -133,11 +133,14 @@ def pick(faces, width, height, *, cover=.25):
     return None
 
 
-def pick_upper(faces, width, height, *, top=.75):
+def pick_upper(faces, width, height, *, top=.75, head_y=.25):
     """The face of a person box's upper part (:func:`gamst.providers.person_tracks.box_head_region`: the box's own width,
-    from its top): of the faces whose centre lies in the region's upper ``top`` share, the one nearest the region's
-    vertical centre line (the box's middle); a higher score decides between faces equally near. None when there is none."""
-    found = [(abs((x0 + x1) / 2 - width / 2) / max(width, 1.), -score, (score, (x0, y0, x1, y1), points))
+    from just above its top): of the faces whose centre lies in the region's upper ``top`` share, the one nearest where
+    the box's head would be (its middle, ``head_y`` of the region down), by distance over the region's size; a higher
+    score decides between faces equally near. None when there is none. Whose face it is, among the frame's people, the
+    lane decides (:meth:`gamst.providers.person_tracks.PersonTracks`)."""
+    found = [(abs((x0 + x1) / 2 - width / 2) / max(width, 1.) + abs((y0 + y1) / 2 - head_y * height) / max(height, 1.),
+              -score, (score, (x0, y0, x1, y1), points))
              for score, (x0, y0, x1, y1), points in faces if (y0 + y1) / 2 <= top * height]
     return min(found, key=lambda item: item[:2])[2] if found else None
 
@@ -189,6 +192,13 @@ class DetectedFaceEmbedder:
         if found is None or found[0] < self.min_score or eye_distance(found[2]) < self.min_eye_px:
             return None
         return (*found, align(region, found[2], interpolation=self.interpolation))
+
+    def embed_found(self, region, pick=None):
+        """(embedding, face box x0, y0, x1, y1 in the region's pixels) of the region's face, or None."""
+        found = self.face(region, pick) if region is not None else None
+        if found is None:
+            return None
+        return self.embedder.embed(found[3]), [float(value) for value in found[1]]
 
     def embed(self, region, pick=None):
         if region is None:

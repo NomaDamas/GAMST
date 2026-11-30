@@ -443,9 +443,10 @@ async def _embedded(embedder, crop):
     if embedder is None or crop is None:
         return None
     try:
-        if getattr(crop, 'pick', None):     # a person box's upper part (person_tracks): the worker picks its face
-            value = embedder.embed(crop.image, pick=crop.pick)
-            return await value if hasattr(value, '__await__') else value
+        if getattr(crop, 'pick', None):     # a person box's upper part (person_tracks): the worker picks its face,
+            found = embedder.embed_found(crop.image, crop.pick)      # the lane checks it is this person's
+            found = await found if hasattr(found, '__await__') else found
+            return None if found is None or not crop.accept(found[1]) else found[0]
         return await embed(embedder, crop)
     except ValueError:      # too small or unclear for the model
         return None

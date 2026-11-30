@@ -252,10 +252,23 @@ class FlowBoxes:
         return moved
 
 
+def head_cost(face, bbox):
+    """How well a face (its centre, normalized x, y of the frame) sits where a person box's head would be: None when it
+    cannot be that box's (outside its width, or not in its upper part), else the distance from the box's head point
+    (its middle, a fifth of the way down its upper part) over the box's size. A face goes to the box it sits best in."""
+    x, y, w, h = (float(bbox[key]) for key in ('x', 'y', 'width', 'height'))
+    upper = min(h, max(w, .35 * h))
+    fx, fy = face
+    if not (x - .05 * w <= fx <= x + 1.05 * w and y - .1 * h <= fy <= y + .6 * upper) or w <= 0 or upper <= 0:
+        return None
+    return abs(fx - (x + w / 2)) / w + abs(fy - (y + .2 * upper)) / upper
+
+
 def box_head_region(image, bbox, *, max_px=640, min_px=24):
-    """The upper part of a person box, for a face detector that picks the face nearest the box's middle
+    """The upper part of a person box, for a face detector that picks the face nearest where the box's head would be
     (``face_detect.pick_upper``): the box's width (5 % more each side) and, from 5 % of the box height above its top, as
-    tall as the box is wide (at most the box). None for a box smaller than ``min_px``."""
+    tall as the box is wide (at most the box). (region, its origin and scale in the frame's pixels); None for a box
+    smaller than ``min_px``."""
     import cv2
     import numpy as np
     height, width = image.shape[:2]
@@ -276,16 +289,32 @@ def box_head_region(image, bbox, *, max_px=640, min_px=24):
         scale = max_px / side
         region = cv2.resize(region, (max(1, round(region.shape[1] * scale)), max(1, round(region.shape[0] * scale))),
                             interpolation=cv2.INTER_AREA)
-    return region
+    return region, (x0, y0, x1, y1), (width, height)
 
 
 class _BoxRegion:
-    """A face crop of a box region: what the face worker is given, and which face it picks (``upper``)."""
-    __slots__ = ('image',)
+    """A face crop of a box region: what the face worker is given, which face it picks (``upper``), and the check that
+    the face it found is this box's, not a face another box of the frame holds better (:func:`head_cost`: a person in
+    front of someone, or of a poster, never takes their face)."""
+    __slots__ = ('image', 'place', 'size', 'bbox', 'others', 'owner')
     pick = 'upper'
 
-    def __init__(self, image):
-        self.image = image
+    def __init__(self, image, place, size, bbox, others, owner=None):
+        self.image, self.place, self.size, self.bbox, self.others, self.owner = image, place, size, bbox, others, owner
+
+    def accept(self, face_box):
+        if not face_box:
+            return False
+        x0, y0, x1, y1 = self.place
+        cx = (x0 + (face_box[0] + face_box[2]) / 2 * (x1 - x0)) / self.size[0]
+        cy = (y0 + (face_box[1] + face_box[3]) / 2 * (y1 - y0)) / self.size[1]
+        mine = head_cost((cx, cy), self.bbox)
+        better = [cost for cost in (head_cost((cx, cy), other) for other in self.others) if cost is not None]
+        kept = mine is not None and all(mine <= cost for cost in better)
+        if self.owner is not None:
+            key = 'faces_kept' if kept else 'faces_of_another_box'
+            self.owner.counts[key] = self.owner.counts.get(key, 0) + 1
+        return kept
 
 
 # ---------------------------------------------------------------- the module
@@ -334,14 +363,9 @@ class PersonTracks(PersonBinding):
         super().__init__(face, body, **options)
         self._base = dict(face_every_ms=self.face_every_ms, body_every_ms=self.body_every_ms,
                           confirm_every_ms=self.confirm_every_ms)
-        # the binding's capability (vision.person_binding: every reader of who stays as it is), with each track's box
-        # and whether the detector found this frame's boxes
-        from ..capabilities import CapabilitySpec, OutputField
-        self.version = f'upstream.{self.version}'
-        self.spec = CapabilitySpec(
-            CAPABILITY, CAPABILITY, 'video', 'gamst.person_tracks', self.version,
-            (*self.spec.fields, OutputField('detected', 'boolean', required=False)),
-            'frame', stateful=True, freshness_ms=1000, interpretation='estimate', devices=('cpu',), license='Apache-2.0')
+        # the binding's own capability and contract (vision.person_binding: every reader of who stays as it is; a run
+        # that falls back to the old path registers the same one); each track entry also carries its box and whether
+        # the detector found it on this frame
         if face is not None and getattr(face, 'face_input', 'region') != 'region':
             self.counts['no_face_detector'] = 1     # a face is found in a box only by a face model with a detector
         self.table.owners.append(self)
@@ -412,8 +436,9 @@ class PersonTracks(PersonBinding):
     def _crops(self, pose, image, face, body):
         found = [None, None]
         if face and self.face is not None and pose.get('bbox') and getattr(self.face, 'face_input', 'region') == 'region':
+            others = [item['bbox'] for item in getattr(self, '_frame_poses', ()) if item is not pose and item.get('bbox')]
             region = box_head_region(image, pose['bbox'])
-            found[0] = None if region is None else _BoxRegion(region)
+            found[0] = None if region is None else _BoxRegion(*region, pose['bbox'], others, self)
         if body and self.body is not None and pose.get('bbox'):
             from .person_match import body_crop
             found[1] = body_crop(image, pose['bbox'])
@@ -520,13 +545,13 @@ class PersonTracks(PersonBinding):
         if mine:
             self.table.put(ts, [dict(track_id=track, box=tuple(round(value, 6) for value in box), detected=detected)
                                 for track, box, _ in tracked], live=not getattr(self, '_forked', False))
+        self._frame_poses = poses       # a face another box holds better is not this track's (_BoxRegion)
         value = await self._frame(ts, poses, image)
         boxes_of = {track: bbox for track, _, bbox in tracked if track}
         for entry in value.get('tracks') or ():
-            namespaced = entry.get('track_id')
-            if namespaced in boxes_of:
-                entry['bbox'] = {key: round(number, 5) for key, number in boxes_of[namespaced].items()}
-        value['detected'] = detected
+            if entry.get('track_id') in boxes_of:
+                entry['bbox'] = {key: round(number, 5) for key, number in boxes_of[entry['track_id']].items()}
+                entry['detected'] = detected
         counts['busy_ms'] += 1000 * (time.monotonic() - started)
         return value
 
@@ -552,4 +577,4 @@ class PersonTracks(PersonBinding):
                     policy=dict(self._upstream, face_every_ms=self._base['face_every_ms'] if self._base else None))
 
 
-__all__ = ['CAPABILITY', 'FlowBoxes', 'PersonTracks', 'TrackTable', 'box_head_region']
+__all__ = ['CAPABILITY', 'FlowBoxes', 'PersonTracks', 'TrackTable', 'box_head_region', 'head_cost']

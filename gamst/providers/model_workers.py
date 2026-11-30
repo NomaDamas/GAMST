@@ -46,7 +46,7 @@ EMBEDDING = (OutputField('usable', 'boolean'),)
 SOURCES = (OutputField('sources', 'integer'), OutputField('samples_returned', 'integer'))
 FIELDS = {
     'speaker.embedding': ('audio', EMBEDDING),
-    'face.embedding': ('video', EMBEDDING),
+    'face.embedding': ('video', (*EMBEDDING, OutputField('face_box', 'array', required=False))),
     'body.embedding': ('video', EMBEDDING),
     'target_speech.local': ('audio', (OutputField('samples_returned', 'integer'),)),
     'pixit.sources': ('audio', SOURCES),
@@ -127,16 +127,24 @@ def _numpy():
 
 
 class _Embedding(_Worker):
-    def __init__(self, embed, *, picks=False):
-        self.embed, self.picks = embed, picks
+    def __init__(self, embed, *, picks=False, embed_found=None):
+        self.embed, self.picks, self.embed_found = embed, picks, embed_found
 
     def query(self, frame, request):
-        pick = (request or {}).get('pick')
+        pick, box = (request or {}).get('pick'), None
         try:
-            values = self.embed(frame, pick) if self.picks else self.embed(frame)
+            if self.picks and pick:       # which face of the region, and where it is (the lane checks whose it is)
+                found = self.embed_found(frame, pick)
+                values, box = found if found is not None else (None, None)
+            else:
+                values = self.embed(frame, pick) if self.picks else self.embed(frame)
         except ValueError:          # too short, silent or no face: no evidence, not a failure
             values = None
-        return dict(usable=values is not None), _numpy().asarray([] if values is None else values, dtype='<f4')
+        public = dict(usable=values is not None)
+        if box is not None:
+            height, width = frame.data.shape[:2]
+            public['face_box'] = [box[0] / width, box[1] / height, box[2] / width, box[3] / height]
+        return public, _numpy().asarray([] if values is None else values, dtype='<f4')
 
 
 def _speech(samples):
@@ -315,7 +323,8 @@ def load(profile, config):
             from .face_detect import DetectedFaceEmbedder
             embedder = DetectedFaceEmbedder.from_local(config.pop('path'), **config)
             # ``pick``: which face of the region is the track's (face_detect.PICKS; a box region: the upper part)
-            return _Embedding(lambda frame, pick=None: embedder.embed(frame.data, pick=pick), picks=True)
+            return _Embedding(lambda frame, pick=None: embedder.embed(frame.data, pick=pick), picks=True,
+                              embed_found=lambda frame, pick: embedder.embed_found(frame.data, pick))
         from .person_match import LVFaceEmbedder
         embedder = LVFaceEmbedder.from_local(config.pop('path'), **config)
         return _Embedding(lambda frame: embedder.embed(frame.data))
@@ -411,6 +420,13 @@ class _Client:
 
 
 class RemoteEmbedder(_Client):
+    async def embed_found(self, data, pick):
+        """(embedding, face box normalized to the region) of the face ``pick`` chooses in a region, or None."""
+        result, private = await self.worker.query(self._frame(data, 'video'), {'pick': pick})
+        if not result['usable']:
+            return None
+        return private.take('embedding').tolist(), result.get('face_box')
+
     async def embed(self, data, sample_rate=None, *, pick=None):
         """``pick``: for a face model with a detector, which face of the region is the one (face_detect.PICKS)."""
         modality = 'audio' if sample_rate else 'video'

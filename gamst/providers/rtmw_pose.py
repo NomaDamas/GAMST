@@ -44,6 +44,7 @@ MIN_VISIBILITY = .3     # rtmlib's keypoint threshold (``format_result``, ``draw
 # and 26 of 28 open hands and drops 27 of 43 crops with no hand in view. Body joints keep 0.3: rtmlib's gate is on the
 # raw score too, and below 1 clipping changes nothing.
 HAND_MIN_RAW_SCORE = 3.
+MOVED_BOX_SCALE = 1.25  # an upstream box moved by the tracker (not detected on this frame): grown as track_box grows one
 RAW_LIMIT = 100.        # the private payload's bound (``private_payload.CONTRACTS``); raw scores measured are below 12
 DEVICES = ('cpu', 'coreml')
 COMPUTE_UNITS = ('ALL', 'CPUAndGPU', 'CPUOnly', 'CPUAndNeuralEngine')
@@ -418,11 +419,23 @@ class RTMWPosePlugin(PerceptionPlugin):
             outputs.append(committed(frame, poses, tracks, self.name, self.version, self.tracker_name, self.joints))
         return outputs
 
+    def _crop_box(self, entry):
+        """The crop of an upstream box: a detection's box as it is (as the detector's own path crops it); a box the
+        tracker moved between detections grown by ``MOVED_BOX_SCALE`` about its centre, as the detector's path grows the
+        box around the last keypoints between detections (``track_box``), so a limb that moves out of it stays in view.
+        The same entry gives the same crop in every lane."""
+        box = entry['box']
+        if entry.get('detected', True):
+            return box
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        half_w, half_h = (box[2] - box[0]) * MOVED_BOX_SCALE / 2, (box[3] - box[1]) * MOVED_BOX_SCALE / 2
+        return (max(0., cx - half_w), max(0., cy - half_h), min(1., cx + half_w), min(1., cy + half_h))
+
     async def _upstream_batch(self, frames):
         """The upstream lane's boxes of each frame (waited for) -> the pose of each box, with its track."""
         entries = [await self.tracks.get(frame.timestamp_ms) or () for frame in frames]
         found = await self.remote.infer_batch([frame.data for frame in frames], [frame.timestamp_ms for frame in frames],
-                                              boxes=[[entry['box'] for entry in items] for items in entries])
+                                              boxes=[[self._crop_box(entry) for entry in items] for items in entries])
         outputs = []
         for frame, items, poses in zip(frames, entries, found):
             if len(poses) != len(items):

@@ -44,6 +44,10 @@ class Color:
         self.picks.append(pick)
         return [float(v) + 1e-6 for v in image.reshape(-1, 3).mean(0)]
 
+    def embed_found(self, image, pick):
+        """The face is the region's top middle (where the box's head is)."""
+        return self.embed(image, pick), [.4, .1, .6, .3]
+
 
 class Detector:
     """The person detector double: the red person's box, on every frame it is asked."""
@@ -216,12 +220,23 @@ class FacePickTest(unittest.TestCase):
     def test_the_face_of_a_box_is_its_upper_part_nearest_its_middle(self):
         from gamst.providers.face_detect import pick_upper
         from gamst.providers.person_tracks import box_head_region
+        from gamst.providers.person_tracks import _BoxRegion, head_cost
         image = np.zeros((400, 400, 3), np.uint8)
-        region = box_head_region(image, dict(x=.25, y=.1, width=.25, height=.8))
+        region, place, size = box_head_region(image, dict(x=.25, y=.1, width=.25, height=.8))
         self.assertEqual(region.shape[:2], (128, 110))         # the box width; 5 % above it, then as tall as it is wide
         faces = [(.9, (0., 5., 30., 35.), []), (.7, (40., 10., 70., 40.), []), (.99, (40., 100., 70., 115.), [])]
-        self.assertEqual(pick_upper(faces, 110, 116)[0], .7)    # nearest the middle, in the upper part
-        self.assertIsNone(pick_upper([(.9, (40., 100., 70., 115.), [])], 110, 116))
+        self.assertEqual(pick_upper(faces, 110, 128)[0], .7)    # nearest where its head would be, in the upper part
+        self.assertIsNone(pick_upper([(.9, (40., 100., 70., 115.), [])], 110, 128))
+        # a person standing in front of a poster: the poster's face sits better in the poster's own box
+        person, poster = dict(x=.23, y=.16, width=.30, height=.84), dict(x=.14, y=.29, width=.22, height=.39)
+        self.assertLess(head_cost((.25, .34), poster), head_cost((.25, .34), person) or 9)
+        crop = _BoxRegion(region, place, size, person, [poster])
+        px0, py0, px1, py1 = place
+        def at(fx, fy):         # a face box (normalized to the region) centred at frame point (fx, fy)
+            cx, cy = (fx * 400 - px0) / (px1 - px0), (fy * 400 - py0) / (py1 - py0)
+            return [cx - .05, cy - .05, cx + .05, cy + .05]
+        self.assertFalse(crop.accept(at(.25, .34)))             # the poster's face: not this person's
+        self.assertTrue(crop.accept(at(.38, .22)))              # this person's own head
 
 
 @unittest.skipUnless(HAS_CV, 'needs numpy and opencv')
@@ -271,7 +286,7 @@ class PersonTracksTest(unittest.IsolatedAsyncioTestCase):
             await module.settled()
         track = values[0]['tracks'][0]['track_id']
         self.assertTrue(all(value['tracks'][0]['track_id'] == track for value in values))
-        self.assertEqual([value['detected'] for value in values], [True, False, False, True, False, False])
+        self.assertEqual([value['tracks'][0]['detected'] for value in values], [True, False, False, True, False, False])
         bound = [event for value in values for event in value['events'] if event['event'] == 'person.bound']
         self.assertEqual((bound[0]['who'], bound[0]['start_ms'], bound[0]['by']), ('P', 1000, 'face'))  # back to its start
         self.assertIn('upper', module.face.picks)              # the face was looked for in the box's upper part
@@ -394,7 +409,7 @@ class RecipeTest(unittest.TestCase):
                          ('person-tracks', ['camera'], .15, 500))
         self.assertEqual(tracks['catch_up']['tail_ms'], 0)
         pose = upstream['modules'][1]
-        self.assertEqual((pose['tracks'], 'det_every_ms' in pose, pose['catch_up']['sustain_ms']), ('person_tracks', False, 1000))
+        self.assertEqual((pose['tracks'], pose['catch_up']['sustain_ms']), ('person_tracks', 1000))
         exemplar = next(item for item in upstream['modules'] if item['name'] == 'exemplar')
         self.assertIn('person_tracks:vision.person_binding', exemplar['consumes'])
         self.assertIs(with_identity(recipe, 'lanes'), recipe)
