@@ -149,6 +149,11 @@ class RTMWModels:
         import numpy as np
         import onnxruntime as ort
         from rtmlib import RTMPose, YOLOX
+        if device in ('auto', 'cuda') and callable(getattr(ort, 'preload_dlls', None)):
+            try:        # onnxruntime-gpu >= 1.21 loads pip-installed CUDA / cuDNN libraries only when asked
+                ort.preload_dlls()
+            except Exception:
+                pass
         if device == 'auto':        # gamst.accel's rule for an ONNX model: the fastest provider this runtime has
             available = ort.get_available_providers()
             device = 'cuda' if 'CUDAExecutionProvider' in available else \
@@ -173,6 +178,8 @@ class RTMWModels:
             name = self.pose.session.get_inputs()[0].name
             for size, session in [(1, self.pose.session), *self._fixed.items()]:
                 session.run(None, {name: np.zeros((size, 3, height, width), 'f4')})
+            if self.pose.session.get_providers()[0] != 'CUDAExecutionProvider':
+                device = self.device = 'cpu'     # the CUDA provider did not load: say so, the sessions run on the CPU
         if device == 'coreml':
             cache = coreml_cache(path, cache_dir)
             clear_dead_coreml_temp()
