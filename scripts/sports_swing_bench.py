@@ -82,6 +82,23 @@ def stored_events(db, capability):
         store.close()
 
 
+def logged_events(log, capability):
+    """Every event of ``capability`` the headless run printed (one JSON line per observation). The Store keeps only
+    its newest ``--max-records``; the log has them all."""
+    import json as _json
+    found = []
+    for line in Path(log).read_text(errors='replace').splitlines():
+        if not line.startswith('{') or f'"{capability}"' not in line:
+            continue
+        try:
+            row = _json.loads(line)
+        except ValueError:
+            continue
+        if row.get('capability') == capability:
+            found += row.get('events') or ()
+    return found
+
+
 def one(group, items, args, extra):
     out = Path(args.out) / group
     out.mkdir(parents=True, exist_ok=True)
@@ -101,18 +118,28 @@ def one(group, items, args, extra):
         if code or not example.exists():
             return dict(group=group, error='enroll failed (enroll.log)')
     video = out / 'swings.mp4'
-    starts = joined([clips / f"{item['id']}.mp4" for item in tests], video)
+    rescore = args.rescore and (out / 'run.log').exists() and video.exists()
+    if rescore:
+        starts, at = [], 0.
+        for item in tests:
+            fps, frames = probe(clips / f"{item['id']}.mp4")
+            starts.append((at, fps))
+            at += frames / fps
+    else:
+        starts = joined([clips / f"{item['id']}.mp4" for item in tests], video)
     truth = [dict(address=at + item['events']['address'] / fps, impact=at + item['events']['impact'] / fps,
                   finish=at + item['events']['finish'] / fps) for item, (at, fps) in zip(tests, starts)]
-    started = time.monotonic()
-    code = subprocess.call([sys.executable, '-c', RUN, 'run', 'swing', '--stack', args.stack, '--timing', args.timing,
-                            '--video', str(video), '--exemplar', str(example), '--headless', '--store', str(out / 'run.db'),
-                            '--report', str(out / 'report.json'), '--without', 'onsets', '--without', 'impact', *extra],  # silent clips
-                           stdout=open(out / 'run.log', 'w'), stderr=subprocess.STDOUT)
+    started, code = time.monotonic(), 0
+    if not rescore:
+        code = subprocess.call([sys.executable, '-c', RUN, 'run', 'swing', '--stack', args.stack, '--timing', args.timing,
+                                '--video', str(video), '--exemplar', str(example), '--headless', '--max-records', '400000',
+                                '--store', str(out / 'run.db'), '--report', str(out / 'report.json'),
+                                '--without', 'onsets', '--without', 'impact', *extra],      # silent clips
+                               stdout=open(out / 'run.log', 'w'), stderr=subprocess.STDOUT)
     wall = time.monotonic() - started
     report = json.loads((out / 'report.json').read_text()) if (out / 'report.json').exists() else {}
     start_ms = report.get('start_ms', 0)
-    ends = sorted((event['end_ms'] - start_ms) / 1000 for event in stored_events(out / 'run.db', 'temporal.exemplar_events')
+    ends = sorted((event['end_ms'] - start_ms) / 1000 for event in logged_events(out / 'run.log', 'temporal.exemplar_events')
                   if event.get('event') == 'exemplar.matched' and isinstance(event.get('end_ms'), (int, float)))
     used, errors = set(), []
     for swing in truth:
@@ -138,6 +165,7 @@ def main(argv=None):
     parser.add_argument('--stack', default='sota')
     parser.add_argument('--timing', choices=['realtime', 'post'], default='post')
     parser.add_argument('--out', required=True)
+    parser.add_argument('--rescore', action='store_true', help='score the runs already in --out again (no new runs)')
     args, extra = parser.parse_known_args(argv)
     extra = [item for item in extra if item != '--']
     groups = collections.defaultdict(list)
@@ -150,7 +178,7 @@ def main(argv=None):
     for (player, view), items in chosen:
         group = f"{player.lower().replace(' ', '_')}-{view}"
         done = Path(args.out) / group / 'result.json'      # a finished group is kept (a Spot VM may stop mid-run)
-        result = json.loads(done.read_text()) if done.exists() else one(group, items, args, extra)
+        result = json.loads(done.read_text()) if done.exists() and not args.rescore else one(group, items, args, extra)
         if 'error' not in result and result.get('exit_code') == 0:
             done.write_text(json.dumps(result))
         results.append(result)

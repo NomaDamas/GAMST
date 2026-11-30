@@ -108,6 +108,23 @@ def stored_events(db, capability):
         store.close()
 
 
+def logged_events(log, capability):
+    """Every event of ``capability`` the headless run printed (one JSON line per observation). The Store keeps only
+    its newest ``--max-records``; the log has them all."""
+    import json as _json
+    found = []
+    for line in Path(log).read_text(errors='replace').splitlines():
+        if not line.startswith('{') or f'"{capability}"' not in line:
+            continue
+        try:
+            row = _json.loads(line)
+        except ValueError:
+            continue
+        if row.get('capability') == capability:
+            found += row.get('events') or ()
+    return found
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--fsjump3d', required=True, help='folder with skater_X/cam_N/*.mp4 and json/Skater_X/')
@@ -117,6 +134,7 @@ def main(argv=None):
     parser.add_argument('--stack', default='sota')
     parser.add_argument('--timing', choices=['realtime', 'post'], default='post')
     parser.add_argument('--out', required=True)
+    parser.add_argument('--rescore', action='store_true', help='score the run already in --out again (no new run)')
     args, extra = parser.parse_known_args(argv)
     extra = [item for item in extra if item != '--']
     root, out = Path(args.fsjump3d), Path(args.out)
@@ -137,19 +155,20 @@ def main(argv=None):
     listing = out / 'clips.txt'
     listing.write_text(''.join(f"file '{clip.resolve()}'\n" for clip in clips))
     video = out / 'jumps.mp4'
-    if not video.exists():
+    if not video.exists() and not args.rescore:
         subprocess.run(['ffmpeg', '-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', str(listing), '-c:v', 'libx264',
                         '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-an', str(video)], check=True)
-    started = time.monotonic()
-    code = subprocess.call([sys.executable, '-c', RUN, 'run', 'body-rotation', '--stack', args.stack, '--timing',
-                            args.timing, '--video', str(video), '--headless', '--store', str(out / 'run.db'),
-                            '--report', str(out / 'report.json'), *extra],
-                           stdout=open(out / 'run.log', 'w'), stderr=subprocess.STDOUT)
+    started, code = time.monotonic(), 0
+    if not (args.rescore and (out / 'run.log').exists()):
+        code = subprocess.call([sys.executable, '-c', RUN, 'run', 'body-rotation', '--stack', args.stack, '--timing',
+                                args.timing, '--video', str(video), '--headless', '--max-records', '400000', '--store',
+                                str(out / 'run.db'), '--report', str(out / 'report.json'), *extra],
+                               stdout=open(out / 'run.log', 'w'), stderr=subprocess.STDOUT)
     wall = time.monotonic() - started
     report = json.loads((out / 'report.json').read_text()) if (out / 'report.json').exists() else {}
     start_ms = report.get('start_ms', 0)
     found = [dict(start=(e['start_ms'] - start_ms) / 1000, end=(e['end_ms'] - start_ms) / 1000, turns=e['turns'])
-             for e in stored_events(out / 'run.db', 'sports.spin') if e.get('event') == 'spin.jump']
+             for e in logged_events(out / 'run.log', 'sports.spin') if e.get('event') == 'spin.jump']
     used, rows = set(), []
     for jump in jumps:
         options = [(min(e['end'], jump['landing_s']) - max(e['start'], jump['takeoff_s']), i)

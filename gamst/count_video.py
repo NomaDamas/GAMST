@@ -99,6 +99,21 @@ def event_time(event):
     return None
 
 
+def logged_events(log):
+    """Capability -> every event a headless run printed (one JSON observation per line). A long run's Store, and so its
+    report, keeps only the newest ``--max-records``."""
+    found = {}
+    for line in Path(log).read_text(errors='replace').splitlines():
+        if not line.startswith('{"capability"'):
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        found.setdefault(row['capability'], []).extend(row.get('events') or ())
+    return found
+
+
 def load_events(report, wanted):
     if not wanted:
         return []
@@ -600,6 +615,8 @@ def main(argv=None):
     parser.add_argument('--points')
     parser.add_argument('--boxes', metavar='STORE[:CAPABILITY]',
                         help="draw the tracked objects a run stored (default capability sports.tracks), e.g. run.db")
+    parser.add_argument('--log', metavar='RUN_LOG',
+                        help="events from a headless run's log (every one) instead of the report's (the Store's newest)")
     parser.add_argument('--slow', type=int, default=1)
     parser.add_argument('--start', type=float, default=0.)
     parser.add_argument('--end', type=float)
@@ -610,6 +627,9 @@ def main(argv=None):
                         help='after the video, keep its last picture (silent) until every word has settled (at most 30 s)')
     args = vars(parser.parse_args(argv))
     report = json.loads(Path(args.pop('report')).read_text())
+    log = args.pop('log')
+    if log:
+        report['events'] = logged_events(log)
     points = json.loads(Path(args['points']).read_text()) if args['points'] else None
     print(json.dumps(render(report, args.pop('video'), args.pop('out'), **dict(args, points=points)), ensure_ascii=False))
 
