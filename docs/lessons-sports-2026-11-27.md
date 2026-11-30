@@ -86,3 +86,10 @@ Keep adding to this file. Each lesson says what happened, the evidence, and what
 26. **onnxruntime-gpu can fall back to the CPU silently.** RTMW chose `cuda` but its sessions ran on the CPU (160 ms per
     frame) until `ort.preload_dlls()` loaded the pip-installed CUDA libraries (26.6 ms). Now: the adapter checks the
     session's provider and reports `cpu` when CUDA did not load.
+27. **Look for a public mirror before an account or an NDA.** SportsMOT (Codalab sign-up) and SoccerNet tracking
+    (thought to need the NDA) were both public on Hugging Face; the Codalab verification mail never arrived. Now: check
+    the dataset's Hugging Face / GitHub README first.
+28. **Archives made on a Mac carry `._` files**, which broke frame numbering (`._000001.jpg`). Now: the bench skips
+    dot files.
+29. **`pkill -f NAME` over ssh kills the ssh command itself** (its command line contains NAME), again (lesson of
+    `pgrep -f`). Now: stop runs from a script file on the VM.

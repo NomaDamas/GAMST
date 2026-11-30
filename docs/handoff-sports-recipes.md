@@ -3,12 +3,22 @@
 Worktree `.local-run/wt-sports`. Branched from Main at `e137433`, then rebased onto PR #373 (`feat/realtime-pose`,
 `278b8d4`) on the owner's OK (2026-11-28): the PR is stacked on #373 and is retargeted to Main when #373 merges.
 
-## 0c. State on 2026-11-30, evening — read first
+## 0d. State on 2026-12-01 — read first
+
+- M3b done: player tracking on 15 SportsMOT val + 10 SoccerNet tracking clips, three stacks (measurements doc). Both
+  sets came from public Hugging Face copies (no Codalab account, no NDA). team-field sota now uses ByteTrack.
+- RepCount: the demonstrated matcher's misses on lying exercises are explained (measurements doc, M2).
+- SoccerNet Ball Action Spotting (SN-BAS-2025, for possession / pass scoring): access requested by the owner on
+  Hugging Face; waiting for the SoccerNet team's approval and an `HF_TOKEN` in keys.env (the owner adds it).
+- VM stopped. GCP spending follows the owner's limit (ask the owner; not recorded here).
+- No labelled public data found for swing / body-rotation / billiards; only unit tests.
+
+## 0c. State on 2026-11-30, evening
 
 - M2 done: RepCount-A (16 test videos, two stacks; docs/measurements/sports-2026-11-28.md). RepCount was fetched on the
   VM by a headless Chromium (share password `repcount`, published) and resumable curl; the archive was deleted after
   unpacking (data stay on the VM disk).
-- The remaining account credit fell below the owner's KRW 5,000 floor during the M2 runs; the VM was stopped at once.
+- The remaining account credit fell below the owner's spending floor during the M2 runs; the VM was stopped at once.
   No GCP work until the owner says so. The VM disk (models, OpenTTGames, SportsMOT example, RepCount) is still billed.
 - Still open: SportsMOT full set (Codalab sign-up by the owner: password and email code), SoccerNet (NDA),
   tennis / badminton sets, `swing` / `body-rotation` / `billiards` on real footage, why the demonstrated matcher counts
