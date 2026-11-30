@@ -849,7 +849,7 @@ MATH = {'kinematics': 'kinematics:MetricKinematics', 'image-trajectories': 'traj
 
 # ---------------------------------------------------------------- sports parts (docs/sports.md)
 
-ENGINE_START_S = 900     # a model worker's first start may build an optimized engine for this GPU (gamst.accel)
+ENGINE_START_S = 600     # (ProcessProvider allows at most 600 s) a model worker's first start may build an optimized engine for this GPU (gamst.accel)
 SETTINGS_KEYS = ('device', 'precision', 'engine', 'threshold', 'max_objects', 'tracker', 'labels', 'conf', 'iou', 'imgsz',
                  'ensemble', 'median_frames', 'median_every_ms', 'half', 'motion_compensation')
 
