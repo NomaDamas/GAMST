@@ -150,7 +150,10 @@ class Compose(Files, unittest.TestCase):
         self.assertEqual((movement['kind'], movement['method'], movement['confirmed']), ('exemplar', 'rule', True))
         recipe, args = recipes.prepare_run(result['run'][3:], out=open('/dev/null', 'w'))
         self.assertEqual(recipe['name'], 'shotgun')
-        self.assertEqual([item['name'] for item in recipe['modules']], result['modules'])
+        # as the run builds it: who each person is is the upstream person-track lane, before the pose (--identity)
+        upstream = [name for name in result['modules'] if name != 'person_binding']
+        upstream.insert(upstream.index('pose'), 'person_tracks')
+        self.assertEqual([item['name'] for item in recipe['modules']], upstream)
         self.assertEqual((args.who, args.timing, args.camera), ('감스트', 'realtime', 0))
         by_jev = compose(dict(request, name='by-jev'), out=self.folder / 'out' / 'by-jev.json', actor='jev')
         self.assertFalse(json.loads((self.folder / 'out' / 'by-jev.movement.json').read_text())['confirmed'])
