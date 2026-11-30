@@ -601,5 +601,37 @@ class InheritTest(unittest.TestCase):
         self.assertEqual((matched, module.inherited), ([], 0))
 
 
+class TwoOfOnePersonTest(unittest.IsolatedAsyncioTestCase):
+    """Owner decision 74: a framed photo of 감스트 on the wall is 감스트 too; the real person's track does not lose them
+    because the photo holds them."""
+
+    async def frames(self, module):
+        from gamst.private_payload import PrivatePoses
+        photo = dict(bbox=dict(x=.05, y=.1, width=.3, height=.4), track_id='photo', landmarks=[], keypoint_set='box')
+        real = dict(bbox=dict(x=.5, y=.1, width=.3, height=.8), track_id='real', landmarks=[], keypoint_set='box')
+        image = np.zeros((400, 400, 3), np.uint8)
+        image[:, :200] = (0, 0, 255)          # the photo: P's face colour
+        image[:, 200:] = (0, 0, 250)          # the real person: P's face colour too
+        found = []
+        for ts in range(0, 600, 100):
+            value = await module._frame(ts, [dict(photo), dict(real)], image)
+            await module.settled()
+            found += value['events']
+        return found
+
+    @unittest.skipUnless(HAS_CV, 'needs numpy and opencv')
+    async def test_a_photo_and_the_person_are_both_bound_when_each_has_its_own_face(self):
+        events = await self.frames(tracks_module())
+        bound = {item['track_id'] for item in events if item['event'] == 'person.bound' and item['who'] == 'P'}
+        self.assertEqual(bound, {'photo', 'real'})
+        self.assertFalse([item for item in events if item['event'] == 'person.unbound'])     # neither took P away
+
+    @unittest.skipUnless(HAS_CV, 'needs numpy and opencv')
+    async def test_exclusive_keeps_the_old_rule(self):
+        events = await self.frames(tracks_module(exclusive=True))
+        bound = {item['track_id'] for item in events if item['event'] == 'person.bound' and item['who'] == 'P'}
+        self.assertEqual(len(bound), 1)                     # one of the two holds P, the other stays unknown
+
+
 if __name__ == '__main__':
     unittest.main()
