@@ -173,7 +173,7 @@
  "stacks": {
   "default": "sota",
   "sota": {
-   "summary": "GAMST's pick per part (authors' numbers, not yet measured here): RF-DETR (Apache-2.0, COCO 56.5 AP at L), Roboflow trackers BoT-SORT (SportsMOT HOTA 73.8), TrackNetV3 ball heatmaps (MIT, shuttlecock F1 98.56); post adds the authors' temporal ensemble",
+   "summary": "GAMST's pick per part (measured on OpenTTGames table tennis: ball F1 0.84-0.88, the other stacks 0.05-0.23; docs/measurements/sports-2026-11-28.md): RF-DETR (Apache-2.0, COCO 56.5 AP at L), Roboflow trackers BoT-SORT (SportsMOT HOTA 73.8), TrackNetV3 ball heatmaps (MIT, shuttlecock F1 98.56); post adds the authors' temporal ensemble",
    "modules": {},
    "realtime": {
     "modules": {
