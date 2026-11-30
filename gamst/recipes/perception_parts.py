@@ -821,7 +821,8 @@ async def _rtmw_pose(options, context):
     remote = await opener({})
     return dict(module=RTMWPosePlugin(remote, joints=options.get('joints'), tracker=options.get('tracker', 'ocsort'),
                                       batch=int(options.get('batch') or 1), opener=opener,
-                                      fork_settings=options.get('l2_settings'), tracks=tracks))
+                                      fork_settings=options.get('l2_settings'), tracks=tracks,
+                                      crop_scale=options.get('crop_scale')))
 
 
 TRANSCRIPTS = ('speech.transcript_words', 'speech.transcript_update')    # signal names of utterances

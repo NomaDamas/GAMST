@@ -387,7 +387,8 @@ class RTMWPosePlugin(PerceptionPlugin):
     modalities = ('video',)
     owns_process = True
 
-    def __init__(self, remote, *, joints=None, tracker='ocsort', batch=1, opener=None, fork_settings=None, tracks=None):
+    def __init__(self, remote, *, joints=None, tracker='ocsort', batch=1, opener=None, fork_settings=None, tracks=None,
+                 crop_scale=None):
         """``tracks``: the run's :class:`gamst.providers.person_tracks.TrackTable` (the upstream person-track lane):
         each frame's crops are exactly its boxes, each pose keeps its ``track_id`` (and ``who`` as the upstream binding
         knows it now); this module then neither detects nor tracks, in L1, in every L2 interval and in post alike."""
@@ -397,6 +398,9 @@ class RTMWPosePlugin(PerceptionPlugin):
         self.tracker, self.tracker_name, self.batch = create_tracker(tracker), tracker, batch
         self._opener, self._fork_settings, self.spare = opener, dict(fork_settings or {}), None
         self.tracks = tracks
+        self.crop_scale = float(UPSTREAM_BOX_SCALE if crop_scale is None else crop_scale)
+        if not 1. <= self.crop_scale <= 2.:
+            raise ValueError('crop_scale is 1..2')
         if tracks is not None:
             self.version, self.tracker_name = f'{self.version}:upstream', 'upstream'
         if opener is None:
@@ -413,7 +417,8 @@ class RTMWPosePlugin(PerceptionPlugin):
         remote = await self._opener(self._fork_settings)
         l2_started(remote, 'l2 pose')
         return type(self)(remote, joints=self.joints, tracker='ocsort' if self.tracks is not None else self.tracker_name,
-                          batch=self.batch, opener=self._opener, fork_settings=self._fork_settings, tracks=self.tracks)
+                          batch=self.batch, opener=self._opener, fork_settings=self._fork_settings, tracks=self.tracks,
+                          crop_scale=self.crop_scale)
 
     async def prestart(self):
         """Open the next fork now (an L2 worker that starts later does not wait for its model to load)."""
@@ -460,7 +465,8 @@ class RTMWPosePlugin(PerceptionPlugin):
         crop in every lane."""
         box = entry['box']
         cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
-        half_w, half_h = (box[2] - box[0]) * UPSTREAM_BOX_SCALE / 2, (box[3] - box[1]) * UPSTREAM_BOX_SCALE / 2
+        scale = getattr(self, 'crop_scale', UPSTREAM_BOX_SCALE)
+        half_w, half_h = (box[2] - box[0]) * scale / 2, (box[3] - box[1]) * scale / 2
         return (max(0., cx - half_w), max(0., cy - half_h), min(1., cx + half_w), min(1., cy + half_h))
 
     async def _upstream_batch(self, frames):
