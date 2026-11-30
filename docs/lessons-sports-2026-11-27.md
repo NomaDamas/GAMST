@@ -80,3 +80,9 @@ Keep adding to this file. Each lesson says what happened, the evidence, and what
     38 ms sharing the T4 with TrackNetV3. Realtime is decided by the lanes together on one device.
 24. **`pgrep -f` matches its own ssh command.** A status check reported a finished run as running. Now: check the
     run's own end marker or its metrics file.
+25. **Check the credit before and after each paid run, not only at milestones.** The remaining credit went below the
+    owner's floor during the RepCount runs; it was read only afterwards (billing posts late and other projects share
+    the account). Now: read the credit before starting a run and stop when the margin is below one hour of the VM.
+26. **onnxruntime-gpu can fall back to the CPU silently.** RTMW chose `cuda` but its sessions ran on the CPU (160 ms per
+    frame) until `ort.preload_dlls()` loaded the pip-installed CUDA libraries (26.6 ms). Now: the adapter checks the
+    session's provider and reports `cpu` when CUDA did not load.

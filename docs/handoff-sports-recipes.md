@@ -3,7 +3,18 @@
 Worktree `.local-run/wt-sports`. Branched from Main at `e137433`, then rebased onto PR #373 (`feat/realtime-pose`,
 `278b8d4`) on the owner's OK (2026-11-28): the PR is stacked on #373 and is retargeted to Main when #373 merges.
 
-## 0b. State on 2026-11-30 — read first
+## 0c. State on 2026-11-30, evening — read first
+
+- M2 done: RepCount-A (16 test videos, two stacks; docs/measurements/sports-2026-11-28.md). RepCount was fetched on the
+  VM by a headless Chromium (share password `repcount`, published) and resumable curl; the archive was deleted after
+  unpacking (data stay on the VM disk).
+- The remaining account credit fell below the owner's KRW 5,000 floor during the M2 runs; the VM was stopped at once.
+  No GCP work until the owner says so. The VM disk (models, OpenTTGames, SportsMOT example, RepCount) is still billed.
+- Still open: SportsMOT full set (Codalab sign-up by the owner: password and email code), SoccerNet (NDA),
+  tennis / badminton sets, `swing` / `body-rotation` / `billiards` on real footage, why the demonstrated matcher counts
+  0 on sit-ups and bench press.
+
+## 0b. State on 2026-11-30
 
 - Done: racket (OpenTTGames, 2 clips) and team tracking (SportsMOT example, 3 clips) measured on GCP: CPU, T4, and T4
   optimized; `gamst/accel.py` picks device / precision / engine per machine (CUDA fp16 + compile or TensorRT engines
