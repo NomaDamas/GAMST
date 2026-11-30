@@ -67,3 +67,16 @@ Keep adding to this file. Each lesson says what happened, the evidence, and what
     `nvidia-*` packages, so `libtorch_global_deps.so` was missing. Now: reinstall with dependencies.
 20. **A cloud credit can be shared with other work.** A floor on the remaining credit of a billing account cannot be kept
     by one project's runs alone; report the bench project's own cost and the account's remaining credit separately.
+
+## Optimization (2026-11-30)
+
+21. **Measure where the milliseconds go before optimizing.** The models were not the main cost: PIL resizing a 1080p
+    frame took 38.8 of TrackNetV3's 56 ms, CPU conversion 17 of RF-DETR's 36 ms, BoT-SORT's motion compensation 21.8 of
+    YOLO26-m's 30 ms. Now: per-part timings first (`model_speed.py`, then each stage alone).
+22. **Make the same model faster, automatically, and say how it ran.** `gamst.accel` chooses fp16 + compile / TensorRT
+    on CUDA, MPS on a Mac, CPU otherwise, falls back when an engine cannot be built, and every record carries the
+    runtime. Parity was checked for each change (RF-DETR boxes within 1 px; GPU resize within 0.12 grey levels).
+23. **A model alone is not a lane.** YOLO26-m measured 8.4 ms in isolation and 18 ms as a lane; RF-DETR 16 ms alone and
+    38 ms sharing the T4 with TrackNetV3. Realtime is decided by the lanes together on one device.
+24. **`pgrep -f` matches its own ssh command.** A status check reported a finished run as running. Now: check the
+    run's own end marker or its metrics file.

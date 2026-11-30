@@ -3,7 +3,20 @@
 Worktree `.local-run/wt-sports`. Branched from Main at `e137433`, then rebased onto PR #373 (`feat/realtime-pose`,
 `278b8d4`) on the owner's OK (2026-11-28): the PR is stacked on #373 and is retargeted to Main when #373 merges.
 
-## 0a. GCP measurement state (2026-11-28, evening) — read first
+## 0b. State on 2026-11-30 — read first
+
+- Done: racket (OpenTTGames, 2 clips) and team tracking (SportsMOT example, 3 clips) measured on GCP: CPU, T4, and T4
+  optimized; `gamst/accel.py` picks device / precision / engine per machine (CUDA fp16 + compile or TensorRT engines
+  cached per GPU, MPS, CPU) for RF-DETR, YOLO26, TrackNetV3, SigLIP. Numbers: docs/measurements/sports-2026-11-28.md.
+- Result: 25 fps team tracking is realtime on one T4 with RF-DETR large; 120 fps racket is not (detector and ball
+  model 38-41 ms per frame sharing one T4, 8 ms per input frame), though realtime bounces went 0 -> 19 of 28.
+- Local copies (never uploaded): `try-it/testbed/sports/gcp-m1/` (4 videos, metrics and reports of 45 runs).
+- VM `gamst-sports` stopped (n1-standard-8 + T4, 100 GB disk still billed). Remaining account credit is near the
+  owner's floor: no more GCP work without the owner's word; deleting the VM is the owner's decision.
+- Not done: RepCount / SoccerNet / tennis / badminton data, `body-reps` / `swing` / `body-rotation` / `billiards` on
+  real footage, passes and possession scoring, bounce F1 drop at 120 fps.
+
+## 0a. GCP measurement state (2026-11-28, evening)
 
 - Measured (docs/measurements/sports-2026-11-28.md): racket on two OpenTTGames clips (CPU post / realtime, T4 post /
   realtime), team tracking on the SportsMOT example (T4, three stacks, post / realtime). Videos and metrics are local
