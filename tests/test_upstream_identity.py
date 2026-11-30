@@ -627,6 +627,24 @@ class TwoOfOnePersonTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse([item for item in events if item['event'] == 'person.unbound'])     # neither took P away
 
     @unittest.skipUnless(HAS_CV, 'needs numpy and opencv')
+    async def test_a_weak_face_makes_no_second_track_of_a_person_in_view(self):
+        module = tracks_module(face_threshold=.3, face_reject=.2, concurrent_face=.5)
+        from gamst.private_payload import PrivatePoses  # noqa: F401
+        photo = dict(bbox=dict(x=.05, y=.1, width=.3, height=.4), track_id='photo', landmarks=[], keypoint_set='box')
+        other = dict(bbox=dict(x=.5, y=.1, width=.3, height=.8), track_id='other', landmarks=[], keypoint_set='box')
+        image = np.zeros((400, 400, 3), np.uint8)
+        image[:, :200] = (0, 0, 255)          # P's face: cosine 1
+        image[:, 200:] = (0, 230, 100)        # someone else: cosine 0.40 with P's face, above face_threshold 0.3
+        events = []
+        for ts in range(0, 600, 100):          # P is on the photo first; then someone with a weak P-like face comes in
+            value = await module._frame(ts, [dict(photo)] + ([dict(other)] if ts >= 200 else []), image)
+            await module.settled()
+            events += value['events']
+        bound = {item['track_id'] for item in events if item['event'] == 'person.bound' and item['who'] == 'P'}
+        self.assertEqual(bound, {'photo'})
+        self.assertGreater(module.counts['concurrent_refused'], 0)
+
+    @unittest.skipUnless(HAS_CV, 'needs numpy and opencv')
     async def test_exclusive_keeps_the_old_rule(self):
         events = await self.frames(tracks_module(exclusive=True))
         bound = {item['track_id'] for item in events if item['event'] == 'person.bound' and item['who'] == 'P'}

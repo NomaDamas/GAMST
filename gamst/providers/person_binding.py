@@ -471,7 +471,7 @@ class PersonBinding:
                  body_every_ms=500, lost_ms=5000, continue_ms=1000, continue_iou=.3, body_reject=.6, session_size=32,
                  max_images=32, face_indices=MEDIAPIPE_FACE_POINTS, anonymous=True, scene_cuts=True,
                  appearance_across_cuts=False, switch_threshold=None, switch_after=2, scene_threshold=None,
-                 reject_after=1, reach_back=False, wait_for_scores=False, exclusive=False):
+                 reject_after=1, reach_back=False, wait_for_scores=False, exclusive=False, concurrent_face=.5):
         """Without a face and a body model it binds nobody (no person can be enrolled into it either).
 
         ``anonymous``: every face that is nobody known yet starts a person of its own (P1, P2, ...), so everyone is
@@ -510,8 +510,11 @@ class PersonBinding:
                           anonymous=anonymous, scene_cuts=scene_cuts, appearance_across_cuts=appearance_across_cuts,
                           switch_threshold=switch_threshold, switch_after=switch_after, scene_threshold=scene_threshold,
                           reject_after=reject_after, reach_back=reach_back, wait_for_scores=wait_for_scores,
-                          exclusive=exclusive)
+                          exclusive=exclusive, concurrent_face=concurrent_face)
         self.wait_for_scores = bool(wait_for_scores)
+        # a second track takes a person another track in view holds only by its own face at least this (not by body):
+        # with 0.15 for every claim, other people of 관제탑 took 감스트 beside him (docs/measurements/upstream-identity)
+        self.concurrent_face = float(concurrent_face)
         # one person on one track at a time (True), or on several when each has its own evidence (False, decision 74)
         self.exclusive = bool(exclusive)
         self.reject_after = max(1, int(reject_after))
@@ -933,6 +936,10 @@ class PersonBinding:
                 if chosen is None:
                     continue
                 name = chosen[0]
+                elsewhere = [other for other in bindings.holders(name) if other != track and other in tracks]
+                if elsewhere and bindings.who(track) != name and chosen[1] < self.concurrent_face:
+                    self.counts['concurrent_refused'] = self.counts.get('concurrent_refused', 0) + 1
+                    continue        # the person is on another track in view: a weak face does not make a second
                 if bindings.who(track) != name:
                     events.append(bindings.bind(track, name, ts, 'face', floor=(scores.get('against') or {}).get(name),
                                                 face_score=face.get(name), body_score=body.get(name)))
@@ -988,8 +995,9 @@ class PersonBinding:
                 continue
             face, body = self._fresh(scores, 'face'), self._fresh(scores, 'body')
             chosen = self._best(body, self.body_threshold)
-            if chosen is None or self.exclusive and bindings.holder(chosen[0]) is not None:
-                continue
+            if chosen is None or bindings.holder(chosen[0]) is not None and (
+                    self.exclusive or any(other in tracks for other in bindings.holders(chosen[0]))):
+                continue        # appearance alone never makes a second track of a person in view
             if face.get(chosen[0]) is not None and face[chosen[0]] < self.face_reject:
                 continue
             claims.setdefault(chosen[0], []).append(track)
