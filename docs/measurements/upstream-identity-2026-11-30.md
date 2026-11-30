@@ -9,7 +9,28 @@ reject 0.10, reject_after 2, body 0.85, reach_back, `감스트.person.json`; 관
 `GAMST_SPILL_FLOOR_GB=5`; free disk and `uptime` load before and after each run are in section 8. Every number below is
 measured; one run per row.
 
-## 요약 (한국어)
+## 요약 (2라운드, 2026-12-01; 사장님 승인 후)
+
+| 감스트 F1 (맞음/말함/정답) | 맨까송 | 관제탑 |
+|---|---|---|
+| 옛 post (Main) | 0.600 (9/14/16) | 0.860 (37/47/39) |
+| 1라운드 새 post / 실시간 | 0.452 / 0.452, 0.333 | 0.753 / 0.771, 0.667 |
+| **2라운드 새 post** | **0.485** (8/17/16) | **0.818** (36/49/39) |
+| **2라운드 새 실시간 1회 / 2회** | **0.485 / 0.424** | **0.721 / 0.705** |
+
+- **고친 것:** (1) 움직임으로 옮긴 상자가 검출 사이에 커지지 않게(마지막 검출 크기의 0.9–1.1), 모양이 바뀐 같은 사람은 같은 트랙
+  번호를 유지(관제탑 28번), 동작 중간에 번호가 바뀌면 열린 창을 물려받음. 관제탑의 1초 리듬 가짜 사건이 없어지고 모두의 F1이
+  옛 post와 같아졌습니다(0.795 vs 0.800). (2) 결정 74: 사진도 감스트, 한 사람이 동시에 두 트랙에 있을 수 있음. 다만 두 번째
+  트랙은 자기 얼굴 0.5 이상일 때만(몸만으로는 안 됨). 0.15로 다 허용했더니 관제탑에서 다른 사람이 감스트가 되어 0.727로
+  떨어졌습니다(측정). (3) 위쪽 레인을 자기 스레드·이벤트 루프로: 실시간 밀림 p50 0.7–1.0초 → 0.2–0.27초, 실시간 얼굴 점수
+  수가 post와 같아졌습니다(맨까송 158/164 vs 157, 관제탑 956/952 vs 950). (4) #388(얼굴·몸 CoreML) 병합.
+- **사람 확인:** 실시간과 post가 같습니다(관제탑 P/R 0.994/0.807 vs 0.993/0.790). 사진 박스를 감스트로 세면 맨까송 post
+  0.951/0.762입니다. 사진 트랙에서 나온 동작 사건은 모든 실행에서 0입니다.
+- **목표(새 post ≥ 옛 post)는 아직 아님.** 남은 차이는 누구가 아니라 **세기**입니다. 맨까송의 남는 감스트 사건은 펀치가 아닌
+  감스트의 다른 동작이고(옛 post에도 같은 종류), 관제탑 실시간은 post보다 6개를 덜 맞혔는데 L2 경계와 상관이 없습니다(원인 미확인).
+  자르기 배율 1.1은 맨까송 post 9/18(1회)로 좋아 보이지만 관제탑에서 안 쟀으므로 기본값은 1.25로 둡니다.
+
+## 요약 (1라운드, 2026-11-30)
 
 **무엇을 만들었나.** 사람을 찾고 누구인지 정하는 일을 입력마다 하나뿐인 위쪽 레인(`person_tracks`)으로 옮겼습니다. 이 레인은
 끊기지 않습니다. 사람 찾기(YOLOX, 500 ms마다), 매 프레임 움직임 추적(median flow + OC-SORT 번호), 누구인지(얼굴·몸, 기존
@@ -271,6 +292,8 @@ own process would free the event loop (not done, not measured).
 
 ## 6. A still picture's face (asked: it should not bind a live track)
 
+*Round 2: owner decision 74 settled this differently: the photo IS 감스트, and both tracks may hold 감스트 when each has its own face (section 10). What follows is round 1.*
+
 still.py (head region 16x16 gray, mean abs diff vs same place 1 s earlier, every 3rd frame; "still" < 1.5 gray levels)
 맨까송 (d2_man_post dump, upstream tracks): poster track person-9 (6.1-11.0 s): p10 0.52, p50 10.95, still 20 % of samples,
   longest still run 0.5 s (감스트 keeps passing in front); photo montage person-6 (3-5 s) longest 0.3 s; person-15 1.4 s.
@@ -308,11 +331,77 @@ pose lane failed on NumPy numbers in a record (lesson 147); it is not used here.
 
 ## 9. Interaction with #388 (identity models on CoreML)
 
+*Round 2: #388 is merged into this branch (section 10). What follows is round 1.*
+
 #388 moves SCRFD, LVFace and PersonViT to CoreML. It touches `onnx_session` (this branch adds the CPU budget there: a
 two-line conflict) and leaves pose (RTMW) as the limit: two people take about 34 ms of pose alone. For this design that
 means the scorer of the upstream lane stops competing for the CPU, which is what made realtime score fewer faces than post
 here; the pose lane stays behind on this Mac either way, and its L2 intervals inherit identity as above. Not rebased, not
 measured together.
+
+## 10. Round 2 (2026-12-01, after the owner's "지금 방향대로 진행해"): the fixes, measured
+
+Code fcc06cb, merged with #388 (identity models on CoreML, chosen per host: `coreml` / `CPUAndGPU` here).
+
+**What changed since round 1**
+1. *One track across a change of box shape.* The cause of 관제탑's 1 s rhythm was a moved box that grew: the median-flow
+   scale was bounded per frame (0.9-1.1) and compounded between detections, so 감스트's box grew over the seated person
+   beside him and his real, narrow box got a new id at the next detection. A moved box now stays within 0.9-1.1 of its last
+   detection's size (`bounded`). A new detection that continues a track lost on that very frame (the narrower box at least
+   70 % inside the wider one, vertical overlap at least 60 %, one to one, appearance not against it: PersonViT of the new
+   box against the lost track's recent look) keeps the lost id (`continues`, `_continue_shapes`; 28 on 관제탑 post). A new id
+   that appears inside a movement takes over the open window of the track it continues, so a movement is counted once
+   (`TrackExemplar._open_window`; 0 needed in these runs).
+2. *Owner decision 74: the photo is 감스트.* One person may be on several tracks at once when each has its own evidence
+   (`person_binding.exclusive`, default off). Measured on 관제탑 post (no photo) with every second claim at the 0.15 face
+   threshold or by body: 감스트 0.727 (36/60/39), identity P/R 0.794/0.789, against 0.828 (36/48/39), 0.995/0.796 with
+   `exclusive=true`. So a second track of a person in view needs its own face at 0.5 (`concurrent_face`; the photo and the
+   real 감스트 scored 0.72-0.85 on 맨까송, in-sample) and never takes them by body alone; a track that holds the person keeps
+   them. 20 weak second claims were refused on 관제탑 post.
+3. *The upstream lane on its own event loop* (`gamst/lane_thread.py`): its detector, face and body workers are opened on
+   that loop; the Pipeline awaits each frame from its own. Measured (section 2 vs below): realtime lag p50 0.7-1.0 s ->
+   0.20-0.27 s on 맨까송; faces scored in realtime 77-119 -> 158-164 (post 157).
+
+**Results (post and realtime twice per clip; F1 of the events the Store kept; identity P / R per truth v2, photos left out)**
+
+| run | 감스트 F1 (matched/said/truth) | everyone F1 | lost | L2 intervals | L2 share of time | L1 share of frames | L1 latency p50/max | L2 latency p50/max | identity P / R | wall s (RTF) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| up_man_post | 0.485 (8/17/16) | 0.524 (11/26/16) | 0 | 0 | 0.0 | 1.0 | — | — | 0.950 / 0.750 | 132.9 (1.98) |
+| up_man_rt1 | 0.485 (8/17/16) | 0.488 (10/25/16) | 0 | 19 | 0.612 | 0.431 | 1.09 / 1.96 s (n=11) | 15.07 / 19.69 s (n=14) | 0.936 / 0.697 | 112.8 (1.68) |
+| up_man_rt2 | 0.424 (7/17/16) | 0.488 (10/25/16) | 0 | 19 | 0.655 | 0.387 | 1.22 / 2.03 s (n=10) | 23.81 / 29.46 s (n=15) | 0.956 / 0.749 | 124.1 (1.85) |
+| up_gwan_post | 0.818 (36/49/39) | 0.795 (60/90/61) | 0 | 0 | 0.0 | 1.0 | — | — | 0.993 / 0.790 | 753.9 (1.44) |
+| up_gwan_rt1 | 0.721 (31/47/39) | 0.715 (54/90/61) | 0 | 64 | 0.415 | 0.376 | — | 606.06 / 953.01 s (n=99) | 0.994 / 0.807 | 1555.3 (2.98) |
+| up_gwan_rt2 | 0.705 (31/49/39) | 0.707 (53/89/61) | 0 | 64 | 0.443 | 0.395 | — | 736.74 / 986.83 s (n=97) | 0.993 / 0.806 | 1590.0 (3.04) |
+
+| run | upstream ms/frame | upstream RTF | lag p50 / p95 / max ms | detections | waited / not waited frames | slow scoring / slow detection frames | faces scored | jobs (replaced, stale) | pose waited for tracks (s) | detect / flow / track / binding / waiting for scores (s) | upstream cuts |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| up_man_post | 8.43 | 0.253 | — / — / — | 245 | 2013 / 0 | 0 / 0 | 157 | 328 (None, 2) | 3.2 | 10.5 / 5.1 / 0.8 / 17.0 / 16.2 | 0 |
+| up_man_rt1 | 15.9 | 0.477 | 200 / 734 / 1568 | 245 | 1305 / 708 | 47 / 0 | 158 | 377 (47, 6) | 9.6 | 19.7 / 4.3 / 0.8 / 32.0 / 31.3 | 0 |
+| up_man_rt2 | 17.74 | 0.532 | 267 / 1001 / 2002 | 245 | 1019 / 994 | 101 / 1 | 164 | 422 (74, 5) | 9.7 | 21.9 / 4.0 / 0.7 / 35.7 / 35.1 | 0 |
+| up_gwan_post | 6.62 | 0.199 | — / — / — | 1046 | 15670 / 0 | 0 / 0 | 950 | 2412 (None, None) | 0.1 | 55.3 / 33.7 / 6.4 / 103.7 / 95.7 | 0 |
+| up_gwan_rt1 | 15.38 | 0.461 | 200 / 600 / 900 | 1046 | 11036 / 4634 | 2 / 0 | 956 | 2591 (224, 1) | 24.9 | 114.0 / 29.9 / 7.8 / 240.9 / 232.7 | 0 |
+| up_gwan_rt2 | 14.3 | 0.429 | 200 / 667 / 1066 | 1046 | 11930 / 3740 | 12 / 0 | 952 | 2580 (248, None) | 19.5 | 108.3 / 29.6 / 7.3 / 224.0 / 215.5 | 0 |
+
+- Identity with the framed photo counted as 감스트 (labels v1; decision 74), P / R: 맨까송 post 0.951 / 0.762, realtime
+  0.937 / 0.709 and 0.957 / 0.761; 관제탑 has no photo boxes (the same as above).
+- Events on the photo's track (the track that is on the labelled photo boxes, inside the photo's times): 0 in every run.
+- 관제탑 realtime: identity as in post (P / R 0.994 / 0.807 and 0.993 / 0.806 against 0.993 / 0.790; faces scored 956 / 952 against 950; the upstream lane p50 200 ms, at most 0.9-1.1 s behind, never cut); the counting is below post (everyone 54 / 90 and 53 / 89 matched / said against 60 / 90). Of post's matches that realtime 1 missed (6, none it added), one was 1.3 s from an L2 edge, the others 39-227 s away: not boundaries; the cause is not found yet (the pose lane's L2 pre-roll was 3.1 s).
+
+**Against the target (new post >= old post: 0.860 / 0.600).** Not reached: 관제탑 post 0.818 (36/49/39) against 0.860
+(37/47/39), 맨까송 post 0.485 (8/17/16) against 0.600 (9/14/16). Everyone's F1 on 관제탑 is the old post's (0.795 / 0.800).
+What is left is counting, not who: on 맨까송 the extra 감스트 events are 감스트's own movements that are not punches (28-45 s);
+the old post had the same kind (30.2, 41.7, 51.7 s), and with identity recall higher (0.75 against 0.68) more of them are
+called 감스트. A crop of 1.1 instead of 1.25 matched 9 / 18 on 맨까송 post (one run; 1.0: 7 / 17), not run on 관제탑: the
+default stays 1.25 (lesson 154).
+
+**Runs (round 2): disk and load**
+
+- up_man_post 00:06:19 free 10668 MB on ~ (floor 5 GB); load averages: 5.29 4.40 4.07 / 00:08:32 free after 10656 MB; load averages: 5.27 4.78 4.27
+- up_man_rt1 00:08:34 free 10656 MB on ~ (floor 5 GB); load averages: 5.27 4.78 4.27 / 00:10:27 free after 10663 MB; load averages: 4.12 4.44 4.19
+- up_man_rt2 00:10:28 free 10663 MB on ~ (floor 5 GB); load averages: 4.12 4.44 4.19 / 00:12:33 free after 10644 MB; load averages: 3.62 4.22 4.14
+- up_gwan_post 00:12:33 free 10644 MB on ~ (floor 5 GB); load averages: 3.62 4.22 4.14 / 00:25:07 free after 11371 MB; load averages: 3.65 3.97 3.99
+- up_gwan_rt1 00:25:09 free 11371 MB on ~ (floor 5 GB); load averages: 3.65 3.97 3.99 / 00:51:04 free after 10923 MB; load averages: 4.60 5.49 4.70
+- up_gwan_rt2 00:51:06 free 10923 MB on ~ (floor 5 GB); load averages: 4.60 5.49 4.70 / 01:17:36 free after 10889 MB; load averages: 4.92 4.48 4.51
 
 ## Commands
 
