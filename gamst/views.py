@@ -278,6 +278,21 @@ class CountView(_Window):
                 ' (나중에: 모든 프레임, 가장 정확한 모델)' if timing == 'post' else ''),
                 f"pose {pose.get('candidate') or pose['use']}" + (' (post: every frame)' if timing == 'post' else '')),
                 (150, 150, 150)))
+        devices = notes.get('devices')
+        if isinstance(devices, dict) and devices:     # where each model runs (recipes.perception_parts.identity_device)
+            short = {'vision.pose': ('자세', 'pose'), 'vision.face_identity': ('얼굴', 'face'),
+                     'vision.body_identity': ('몸', 'body')}
+            parts = []
+            for role, value in devices.items():
+                names = short.get(role, (role, role))
+                units = f"/{value['compute_units']}" if value.get('compute_units') else ''
+                how = str(value.get('chosen') or '')
+                parts.append((f"{names[0]} {value.get('device')}{units}" + (' (자동)' if how.startswith('auto') else
+                                                                           ' (지정)' if how == 'set' else ''),
+                              f"{names[1]} {value.get('device')}{units}" + (' (auto)' if how.startswith('auto') else
+                                                                           ' (set)' if how == 'set' else '')))
+            lines.append((self._say('모델 장치: ' + ' · '.join(ko for ko, _ in parts),
+                                    'devices: ' + ' · '.join(en for _, en in parts)), (150, 150, 150)))
         running = set(getattr(self.pipeline, 'modules', {}) or {})
         left = list(dict.fromkeys([*((recipe.get('composed') or {}).get('left_out') or ()),     # compose's left_out
                                    *(item['name'] for item in recipe.get('modules', ()) if running and

@@ -103,11 +103,11 @@ class SCRFD:
             raise ValueError('an SCRFD model with keypoints has 9 outputs (scores, boxes, keypoints x 3 strides)')
 
     @classmethod
-    def from_local(cls, path, *, sha256=SCRFD_SHA256, device='cpu', compute_units='ALL', cache_dir=None, **options):
-        from .person_match import _verify, onnx_session
-        _verify(path, sha256)
-        model = cls(onnx_session(path, device=device, compute_units=compute_units, cache_dir=cache_dir, free_size=SIZE),
-                    **options)
+    def from_local(cls, path, *, sha256=SCRFD_SHA256, device='cpu', compute_units=None, cache_dir=None, **options):
+        from .person_match import COREML_DEFAULT_UNITS, _verify, onnx_session
+        digest = _verify(path, sha256)
+        model = cls(onnx_session(path, device=device, compute_units=compute_units or COREML_DEFAULT_UNITS,
+                                 cache_dir=cache_dir, free_size=SIZE, sha256=digest), **options)
         model.detect(_np().zeros((SIZE, SIZE, 3), 'uint8'))      # CoreML specializes on the first call
         return model
 
@@ -161,8 +161,9 @@ class DetectedFaceEmbedder:
 
     @classmethod
     def from_local(cls, path, *, sha256=None, detector_path, detector_sha256=SCRFD_SHA256, device='cpu',
-                   compute_units='ALL', cache_dir=None, min_eye_px=6., interpolation='linear', min_score=.5):
-        from .person_match import LVFaceEmbedder
+                   compute_units=None, cache_dir=None, min_eye_px=6., interpolation='linear', min_score=.5):
+        from .person_match import COREML_DEFAULT_UNITS, LVFaceEmbedder
+        compute_units = compute_units or COREML_DEFAULT_UNITS
         embedder = LVFaceEmbedder.from_local(path, sha256=sha256, device=device, compute_units=compute_units,
                                              cache_dir=cache_dir)
         detector = SCRFD.from_local(detector_path, sha256=detector_sha256, device=device, compute_units=compute_units,
