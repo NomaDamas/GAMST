@@ -307,6 +307,9 @@ one track at a time, so while the photo holds 감스트 the live track does not;
 
 ## 7. Suites
 
+Round 2, commit f367d9a (the code of section 10), exported and run through the shared lock: host venv 2,031 tests, errors 3 (the known `test_streaming_semantic`, `test_watch`, `test_yoloe`), failures 0; numpy-free venv after `pip install .` 1,804 tests, errors 32, the same 32 test names as Main's list.
+
+Round 1:
 Commit e3dc5ca (the code of this doc), exported and run through the shared lock:
 - host venv: 2,009 tests, errors 3 (the known `test_streaming_semantic`, `test_watch`, `test_yoloe`), failures 0.
 - numpy-free venv after `pip install .`: 1,782 tests, errors 32, the same 32 test names as Main's list (`main.txt`).
