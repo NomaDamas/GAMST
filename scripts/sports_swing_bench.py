@@ -148,7 +148,11 @@ def main(argv=None):
                      if len(items) >= args.per_group + 2), key=lambda pair: (-len(pair[1]), pair[0]))[:args.groups]
     results = []
     for (player, view), items in chosen:
-        result = one(f"{player.lower().replace(' ', '_')}-{view}", items, args, extra)
+        group = f"{player.lower().replace(' ', '_')}-{view}"
+        done = Path(args.out) / group / 'result.json'      # a finished group is kept (a Spot VM may stop mid-run)
+        result = json.loads(done.read_text()) if done.exists() else one(group, items, args, extra)
+        if 'error' not in result and result.get('exit_code') == 0:
+            done.write_text(json.dumps(result))
         results.append(result)
         print(json.dumps(result), flush=True)
     good = [r for r in results if 'error' not in r]
