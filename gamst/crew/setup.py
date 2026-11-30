@@ -162,6 +162,21 @@ def detect_hardware():
     }
 
 
+def onnx_device(hardware=None):
+    """Where the ONNX identity models (SCRFD, LVFace, PersonViT) run on this host, the same weights everywhere:
+    ``{"device", "compute_units", "host"}``. Apple silicon: CoreML on the GPU (``CPUAndGPU``, fp32: on the owner's
+    clips its embeddings and decisions were the CPU's, docs/measurements/identity-coreml-2026-11-30.md); an NVIDIA GPU
+    (``nvidia-smi`` reports memory): CUDA; otherwise the CPU. ``hardware``: a :func:`detect_hardware` result."""
+    host = hardware if hardware is not None else detect_hardware()
+    accelerator = host.get("accelerator")
+    if accelerator == "mps" or (host.get("os") == "darwin" and host.get("arch") in ("arm64", "aarch64")):
+        from ..providers.person_match import COREML_DEFAULT_UNITS
+        return {"device": "coreml", "compute_units": COREML_DEFAULT_UNITS, "host": "Apple silicon"}
+    if accelerator == "cuda":
+        return {"device": "cuda", "compute_units": None, "host": "NVIDIA GPU"}
+    return {"device": "cpu", "compute_units": None, "host": f"{host.get('os') or '?'} {host.get('arch') or '?'} without a GPU"}
+
+
 def _normalize_hardware(value):
     if value is None:
         return detect_hardware()
