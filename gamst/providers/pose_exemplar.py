@@ -113,14 +113,15 @@ def keypoint_reading(pose, mapping=MEDIAPIPE_BODY, min_visibility=MEDIAPIPE_MIN_
     return mapping, min_visibility
 
 
-def raw_score_gates(pose, mapping):
+def raw_score_gates(pose, mapping, minimum=None):
     """{joint: least raw score} for the joints of ``mapping`` this pose's model gates on its raw keypoint score, or
     None: RTMW's hand joints (:data:`gamst.providers.rtmw_pose.HAND_MIN_RAW_SCORE`). A landmark without
     ``raw_score`` (a worker from before it was sent) keeps the ``visibility`` gate."""
     if not isinstance(pose, dict) or pose.get('keypoint_set') != 'coco_wholebody133':
         return None
     from .rtmw_pose import HAND_MIN_RAW_SCORE
-    gates = {name: HAND_MIN_RAW_SCORE for name in mapping if name in COCO_WHOLEBODY_HANDS}
+    least = HAND_MIN_RAW_SCORE if minimum is None else float(minimum)     # gamst/rules/refinements/hand_raw_gate.py
+    gates = {name: least for name in mapping if name in COCO_WHOLEBODY_HANDS}
     return gates or None
 
 
@@ -281,9 +282,13 @@ class ExemplarEvents:
 
     def __init__(self, *, reference='exemplar', mode=None, enter=.12, exit=.18, min_hold_ms=200,
                  refractory_ms=None, max_gap_ms=1000, modality='video', capability_id='temporal.exemplar_events',
-                 fixed_thresholds=False, mapping=MEDIAPIPE_BODY, min_visibility=.5, contract=None, speaker_bound=True):
+                 fixed_thresholds=False, mapping=MEDIAPIPE_BODY, min_visibility=.5, contract=None, speaker_bound=True,
+                 length_unit=None, hand_min_raw_score=None):
         """``contract``: what a sensor's channels are; a movement learned from others is refused.
-        ``speaker_bound=False``: the sound is not tied to an enrolled voice; every event says so."""
+        ``speaker_bound=False``: the sound is not tied to an enrolled voice; every event says so.
+        ``length_unit`` / ``hand_min_raw_score``: set by rule refinements (gamst/rules/refinements/): the unit of a
+        rule's lengths (:func:`gamst.providers.movement_rule.check_length_unit`) and the least raw score of a hand
+        joint (None: :data:`gamst.providers.rtmw_pose.HAND_MIN_RAW_SCORE`)."""
         if mode not in (None, 'hold', 'sequence'):
             raise ValueError("mode must be 'hold' or 'sequence'")
         if not 0 < enter <= exit:
@@ -297,7 +302,13 @@ class ExemplarEvents:
         self.label, self.scorer, self.rule, self.info = reference, None, None, {}
         self.identity, self.from_ms, self._methods, self._next = {}, 0, [], []
         self._parts, self.combine, self._host, self.rejected = None, None, None, 0
-        self._defaults = dict(enter=enter, exit=exit)
+        from .movement_rule import check_length_unit
+        self.length_unit = check_length_unit(length_unit)
+        self.hand_min_raw_score = None if hand_min_raw_score is None else float(hand_min_raw_score)
+        # every counter made from this one (per track, forks, the parts of rule + examples) keeps the refinements
+        self._defaults = dict(enter=enter, exit=exit, **({'length_unit': self.length_unit} if self.length_unit else {}),
+                              **({'hand_min_raw_score': self.hand_min_raw_score}
+                                 if self.hand_min_raw_score is not None else {}))
         self.spec = CapabilitySpec(
             capability_id, 'temporal.exemplar_events', modality, 'gamst.exemplar_events',
             '3', (OutputField('count', 'integer'), OutputField('status', 'string'),
@@ -389,7 +400,7 @@ class ExemplarEvents:
             if isinstance(value, dict) and 'rule' in value and value.get('positives'):
                 self._combined_parts(value)
             elif isinstance(value, dict) and 'rule' in value:
-                self.mode, self.rule = 'rule', RuleScorer(value['rule'])
+                self.mode, self.rule = 'rule', RuleScorer(value['rule'], self.length_unit)
                 self.enter, self.exit = 0., self.rule.margin
                 self._methods = ['rule']
             else:
@@ -510,9 +521,14 @@ class ExemplarEvents:
             channels, mask, index, aspect = best
             own, visibility = keypoint_reading(poses[index], self.mapping, self.min_visibility,
                                                hands=self.rule.needs_hands)
-            return channels, mask, body_points(poses[index]['landmarks'], own, min_visibility=visibility,
-                                               aspect=1. if aspect is None else aspect,
-                                               raw_gates=raw_score_gates(poses[index], own))
+            points = body_points(poses[index]['landmarks'], own, min_visibility=visibility,
+                                 aspect=1. if aspect is None else aspect,
+                                 raw_gates=raw_score_gates(poses[index], own, self.hand_min_raw_score))
+            box = poses[index].get('bbox')
+            if self.rule.length_unit is not None and isinstance(box, dict) and box.get('height'):
+                from .movement_rule import BOX_HEIGHT
+                points[BOX_HEIGHT] = float(box['height'])       # y is in image heights, as the joints'
+            return channels, mask, points
         value = frame.data if isinstance(frame.data, dict) else {}
         channels, mask = value.get('channels'), value.get('mask')
         if not isinstance(channels, list) or not isinstance(mask, list):

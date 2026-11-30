@@ -712,14 +712,21 @@ def _plan(request, folders):
         if request.get('pose'):
             chosen = with_pose(chosen, request['pose'])
             raw = with_pose(raw, request['pose'])
-        if request.get('set'):
-            chosen = with_settings(chosen, request['set'])
-            raw = with_settings(raw, request['set'])
+        from ..rules.refinements import split_settings
+        plain, refine_settings = split_settings(request.get('set'))     # refine.<id>...: rule refinements
+        if plain:
+            chosen = with_settings(chosen, plain)
+            raw = with_settings(raw, plain)
+        if refine_settings:     # kept in the recipe; the run adds the refinements by the same rules
+            raw = dict(raw, refine=refine_settings)
     except (ValueError, SystemExit) as error:
         return [f'{error}'.rstrip('.') + '.'], None
     from .choices import preview
     try:        # how the run resolves it here and now (gamst/recipes/choices.py): the same rules as gamst recipe run
-        resolved = preview(chosen, timing, resources_given=resources or None)
+        resolved, refined = preview(chosen, timing, resources_given=resources or None,
+                                    refine_settings=raw.get('refine') or (),
+                                    movement=movement.get('exemplar') or dict(rule=movement.get('rule'))
+                                    if movement else None)
     except SystemExit as error:
         return [f'{error}'.rstrip('.') + '.'], None
     if resources:
@@ -745,7 +752,7 @@ def _plan(request, folders):
                       'run with --allow-remote-diarization once the cost is accepted.')
     return [], dict(inputs=inputs, timing=timing, mode=mode, movement=movement, words=words, rhythm=rhythm, who=who,
                     base=base, raw=raw, chosen=chosen, include=include, exclude=exclude, reasons=reasons, hosted=hosted,
-                    before=before, resolved=resolved)
+                    before=before, resolved=resolved, refined=refined)
 
 
 def validate_request(request, *, folders=None):
@@ -755,8 +762,10 @@ def validate_request(request, *, folders=None):
     calls, waiting until the cost is accepted (a camera or microphone is not asked about: installing is the consent). A photo few-shot is checked after it is
     enrolled (:func:`enroll_photos`, then :func:`gamst.person_reference.check`, as compose does)."""
     missing, plan = _plan(request, folders)
+    from ..rules.refinements import available
     return dict(ok=not missing, missing=missing, before_run=plan['before'] if plan else [],
-                resolved=plan['resolved'] if plan else [])
+                resolved=plan['resolved'] if plan else [],
+                refinements=dict(plan['refined'] if plan else dict(added=[], skipped=[]), available=available()))
 
 
 def compose(request, *, folders=None, out=None, out_dir=None, actor='user', profile=None):
@@ -910,7 +919,8 @@ def compose(request, *, folders=None, out=None, out_dir=None, actor='user', prof
                 modules=[item['name'] for item in chosen['modules']],
                 left_out=left_out,
                 records=list(chosen.get('records', ())), setup_roles=roles, required_fps=verdict.get('required_fps'),
-                resolved=plan['resolved'],
+                resolved=plan['resolved'], refinements=dict(plan['refined'], available=__import__(
+                    'gamst.rules.refinements', fromlist=['available']).available()),
                 setup=f'gamst recipe setup {recipe_path} --dry-run')
 
 

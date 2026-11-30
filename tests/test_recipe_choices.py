@@ -41,7 +41,7 @@ class Identity(unittest.TestCase):
         self.assertEqual(names(live)[:2], ['person_tracks', 'pose'])
         self.assertNotIn('person_binding', names(live))
         self.assertEqual((live['identity'], live['resolved'][0]['by']), ('upstream', 'auto: timing=realtime'))
-        self.assertEqual(live['lanes_recipe']['modules'], self.recipe['modules'])      # a pose fallback goes back
+        self.assertEqual(names(live['lanes_recipe']), names(self.recipe))      # a pose fallback goes back
         with self.assertRaises(SystemExit):
             choices.resolve(self.recipe, 'later')
 
@@ -66,15 +66,27 @@ class Identity(unittest.TestCase):
         resolved = choices.resolve(rotation, 'realtime')
         self.assertEqual(names(resolved), names(rotation))
         self.assertNotIn('identity', resolved)
-        self.assertEqual(resolved['resolved'], [])
+        self.assertEqual(resolved['resolved'], [dict(choice='refinements', chose=[], by='auto', why='none applies')])
 
-    def test_exclusive_defaults_to_decision_74_and_is_a_setting(self):
-        found = chose(choices.resolve(self.recipe, 'post')['resolved'])
-        self.assertIs(found['exclusive'], False)
-        why = choices.exclusive(self.recipe)['why']
-        self.assertIn('decision 74', why)
-        one = choices.exclusive(recipes.with_settings(self.recipe, ['person_binding.exclusive=true']))
-        self.assertEqual((one['chose'], one['by']), (True, 'set'))
+    def test_the_refinements_that_apply_are_added_and_listed(self):
+        resolved = choices.resolve(self.recipe, 'post')
+        self.assertEqual(chose(resolved['resolved'])['refinements'], ['body_scale_normalizer', 'photo_is_person'])
+        self.assertEqual([item['id'] for item in resolved['refinements']], ['body_scale_normalizer', 'photo_is_person'])
+        exemplar = next(item for item in resolved['modules'] if item['name'] == 'exemplar')
+        self.assertEqual(exemplar['length_unit'], dict(kind='body_scale', k=.2))
+        binding = next(item for item in resolved['modules'] if item['name'] == 'person_binding')
+        self.assertEqual((binding['exclusive'], binding['concurrent_face']), (False, .5))
+        off = choices.resolve(self.recipe, 'post', refine_settings=['refine.photo_is_person=off',
+                                                                   'refine.body_scale_normalizer.k=0.25'])
+        binding = next(item for item in off['modules'] if item['name'] == 'person_binding')
+        self.assertIs(binding['exclusive'], True)                   # off: one person on one track (before decision 74)
+        exemplar = next(item for item in off['modules'] if item['name'] == 'exemplar')
+        self.assertEqual(exemplar['length_unit']['k'], .25)
+        live = choices.resolve(self.recipe, 'realtime')            # the upstream lane keeps the binding's settings
+        tracks = next(item for item in live['modules'] if item['name'] == 'person_tracks')
+        self.assertEqual((tracks['exclusive'], tracks['concurrent_face']), (False, .5))
+        with self.assertRaises(SystemExit):
+            choices.resolve(self.recipe, 'post', refine_settings=['refine.nothing=off'])
 
     def test_the_identity_device_is_chosen_for_the_host_unless_set(self):
         mac = choices.identity_device(self.recipe, hardware=MAC)
@@ -129,7 +141,10 @@ class Compose(Files, unittest.TestCase):
         checked = validate_request(self.shotgun())
         self.assertTrue(checked['ok'], checked)
         self.assertEqual(chose(checked['resolved'])['identity'], 'lanes')
-        self.assertIs(chose(checked['resolved'])['exclusive'], False)
+        self.assertIn('photo_is_person', chose(checked['resolved'])['refinements'])
+        self.assertEqual([item['id'] for item in checked['refinements']['added']],     # the rule measures height
+                         ['body_scale_normalizer', 'photo_is_person'])
+        self.assertIn('body_scale_normalizer', [item['id'] for item in checked['refinements']['available']])
         self.assertIn('identity_device', chose(checked['resolved']))
         self.assertIn('resources', chose(checked['resolved']))
         live = validate_request(self.shotgun(inputs=dict(camera=0), timing='realtime'))
@@ -142,21 +157,25 @@ class Compose(Files, unittest.TestCase):
 
     def test_set_and_resources_reach_the_saved_recipe_and_the_run(self):
         out = self.folder / 'out' / 'shotgun.json'
-        request = self.shotgun(name='shotgun', set=['person_binding.identity=upstream', 'person_binding.exclusive=true'],
+        request = self.shotgun(name='shotgun', set=['person_binding.identity=upstream', 'person_binding.exclusive=true',
+                                                    'refine.body_scale_normalizer.k=0.3'],
                                resources=dict(cpu_share=.5, nice=5, l2_nice=15))
         result = compose(request, out=out)
         self.assertTrue(result['ok'], result)
         found = chose(result['resolved'])
-        self.assertEqual((found['identity'], found['exclusive']), ('upstream', True))
+        self.assertEqual(found['identity'], 'upstream')
         self.assertEqual(found['resources'], dict(cpu_share=.5, nice=5, l2_nice=15))
         saved = json.loads(out.read_text())
         self.assertEqual(saved['resources'], dict(cpu_share=.5, nice=5, l2_nice=15))
+        self.assertEqual(saved['refine'], ['refine.body_scale_normalizer.k=0.3'])
         with open(os.devnull, 'w') as sink:
             recipe, args = recipes.prepare_run(result['run'][3:], out=sink)
         self.assertEqual((recipe['identity'], args.timing), ('upstream', 'post'))
         self.assertEqual(choices.resources(recipe)[1]['by'], 'recipe')
         tracks = next(item for item in recipe['modules'] if item['name'] == 'person_tracks')
-        self.assertIs(tracks['exclusive'], True)
+        self.assertIs(tracks['exclusive'], True)             # an explicit setting wins over the refinement's
+        exemplar = next(item for item in recipe['modules'] if item['name'] == 'exemplar')
+        self.assertEqual(exemplar['length_unit']['k'], .3)
         bad = validate_request(self.shotgun(resources=dict(cpu_share=3)))
         self.assertFalse(bad['ok'])
         self.assertIn('resources.cpu_share', bad['missing'][0])
@@ -168,13 +187,14 @@ class Compose(Files, unittest.TestCase):
 class Shown(unittest.TestCase):
     def test_the_setup_plan_lists_every_choice_with_its_rule(self):
         rules = choices.rules(recipes.load('person-action-count'))
-        self.assertEqual(set(rules), {'identity', 'identity_device', 'exclusive', 'resources'})
+        self.assertEqual(set(rules), {'identity', 'identity_device', 'resources', 'refinements'})
         self.assertEqual({timing: rule['chose'] for timing, rule in rules['identity']['auto'].items()},
                          dict(post='lanes', realtime='upstream'))
         self.assertTrue(rules['identity']['applies'])
         self.assertIn('runs_on', rules['identity_device'])
         for option in rules.values():
             self.assertTrue(option['about'])
+        self.assertIn('body_scale_normalizer', [item['id'] for item in rules['refinements']['available']])
         plan = recipes.plan(recipes.load('person-action-count'))
         self.assertEqual(set(plan['choices']), set(rules))
 

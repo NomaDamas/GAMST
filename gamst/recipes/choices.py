@@ -18,8 +18,9 @@ The choices (:data:`OPTIONS`):
 - ``identity_device``: where the identity models (SCRFD, LVFace, PersonViT) run: CoreML on Apple silicon, CUDA with an
   NVIDIA GPU, else the CPU (same weights; :func:`gamst.recipes.perception_parts.identity_device`). Override:
   ``--set person_binding.device=...`` / ``compute_units``, or the setup profile's role config.
-- ``exclusive``: one enrolled person on at most one track at a time (true), or on several when each track has its own
-  evidence (false, the default: owner decision 74, a framed photo of the person is the person too).
+- ``refinements``: measured criteria added to the recipe's rules and modules when they apply (rule skills,
+  :mod:`gamst.rules.refinements`: e.g. the body-scale length unit of movement rules, decision 74's photo rule).
+  Override: ``--set refine.<id>=off|on``, ``--set refine.<id>.<param>=VALUE``.
 - ``resources``: how much of this machine GAMST may take (:mod:`gamst.resources`): ``cpu_share``, ``nice``,
   ``l2_nice``. Override: ``--cpu-share`` / ``--nice`` / ``--l2-nice``, or the recipe's ``"resources"`` (compose's
   ``resources``).
@@ -35,10 +36,11 @@ LAYOUTS = ('upstream', 'lanes')
 LAYOUT_BY_TIMING = {
     'post': ('lanes', 'post measured better with each lane binding (one uninterrupted lane, nothing to hand over): '
                       '감스트 F1 관제탑 0.860 vs 0.818, 맨까송 0.600 vs 0.485 (upstream)'),
-    'realtime': ('upstream', 'realtime measured better with one upstream person-track lane: 맨까송 0.424-0.485 vs '
-                             '0.261-0.273 (lanes, #384), and no identity lost across L1/L2 boundaries (every lane keeps '
-                             'the same track ids); 관제탑 0.705-0.721 vs 0.667 (lanes + CoreML, 1 run) / 0.747 (#384, a '
-                             'lower bound)'),
+    'realtime': ('upstream', 'realtime measured better with one upstream person-track lane, and equal to its own post: '
+                             '맨까송 0.485 / 0.485 vs 0.261 / 0.273 (lanes, #384) and 0.385 / 0.552 (lanes + CoreML, #388); '
+                             '관제탑 0.828 / 0.818 vs 0.747 (#384, a lower bound) and 0.667 (#388, 1 run); no identity lost '
+                             'across L1/L2 boundaries (every lane keeps the same track ids). Ends paired by (track, start), '
+                             'docs/measurements/counting-gaps-analysis-2026-12-01.md'),
 }
 
 OPTIONS = {
@@ -50,9 +52,6 @@ OPTIONS = {
                             default='auto',
                             about='where the face and body identity models run: auto picks CoreML on Apple silicon, '
                                   'CUDA with an NVIDIA GPU, else the CPU (same weights, embeddings measured equal)'),
-    'exclusive': dict(set='person_binding.exclusive', flag=None, values=(False, True), default=False,
-                      about='one enrolled person on one track at a time (true), or on several when each track has '
-                            'its own evidence, e.g. a framed photo of them and they themselves (false: decision 74)'),
     'resources': dict(set='recipe "resources" {cpu_share, nice, l2_nice}', flag='--cpu-share / --nice / --l2-nice',
                       values=None, default=dict(cpu_share=1., nice=0, l2_nice=10),
                       about='how much of this machine GAMST may take: the CPU share of the CPU model workers, their OS '
@@ -93,18 +92,6 @@ def identity_layout(recipe, timing, flag=None):
     if layout not in LAYOUTS:
         raise SystemExit(f"identity is {' or '.join(('auto',) + LAYOUTS)}, not {layout!r}")
     return dict(choice='identity', chose=layout, by=by, why=why)
-
-
-def exclusive(recipe):
-    binding = _binding(recipe)
-    if binding is None:
-        return None
-    if 'exclusive' in binding:
-        return dict(choice='exclusive', chose=bool(binding['exclusive']), by='set',
-                    why=f"person_binding.exclusive={str(bool(binding['exclusive'])).lower()} (the recipe or --set)")
-    return dict(choice='exclusive', chose=False, by='default',
-                why='owner decision 74: a person may be on two tracks at once when each has its own evidence (a '
-                    'second track needs its own face >= concurrent_face 0.5; body alone never makes a second)')
 
 
 def _onnx_device(hardware=None):
@@ -177,36 +164,72 @@ def resources(recipe, flags=None):
                             'nice of L2 workers (gamst/resources.py)')
 
 
-def resolve(recipe, timing, *, identity=None):
-    """The recipe as it runs at ``timing``: who-each-person-is placed (:func:`gamst.recipes.with_identity`) and every
-    choice listed in ``recipe["resolved"]``. ``identity``: the ``--identity`` flag (None or ``auto``: the recipe's
-    setting, else by timing)."""
+def _movement(movement):
+    """The movement file's dict (a path, a dict or None)."""
+    if movement is None or isinstance(movement, dict):
+        return movement
+    import json
+    from pathlib import Path
+    try:
+        return json.loads(Path(movement).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def refine(recipe, timing, *, refine_settings=(), movement=None):
+    """``(recipe, added, skipped)``: the rule refinements that apply, added (:func:`gamst.rules.refinements.augment`).
+    A wrong ``refine.*`` setting or two conflicting refinements: SystemExit with the sentence."""
+    from ..rules.refinements import augment
+    try:
+        return augment(recipe, dict(timing=timing, movement=_movement(movement), inputs=recipe.get('inputs', ())),
+                       refine_settings)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+
+
+def refinement_choice(added):
+    return dict(choice='refinements', chose=[item['id'] for item in added], by='auto',
+                why='; '.join(f"{item['id']}: {item['why']}" + (' (in-sample)' if item.get('in_sample') else '')
+                              for item in added) or 'none applies')
+
+
+def resolve(recipe, timing, *, identity=None, refine_settings=(), movement=None):
+    """The recipe as it runs at ``timing``: rule refinements added (:func:`refine`), who-each-person-is placed
+    (:func:`gamst.recipes.with_identity`) and every choice listed in ``recipe["resolved"]``. ``identity``: the
+    ``--identity`` flag (None or ``auto``: the recipe's setting, else by timing); ``refine_settings``: the
+    ``refine.*`` settings; ``movement``: the movement file (path or dict) the run counts, when known."""
     from . import with_identity
-    chosen = [choice for choice in (identity_layout(recipe, timing, identity), exclusive(recipe),
-                                    identity_device(recipe)) if choice is not None]
-    layout = next((choice['chose'] for choice in chosen if choice['choice'] == 'identity'), None)
+    layout_choice = identity_layout(recipe, timing, identity)
+    device = identity_device(recipe)
+    recipe, added, skipped = refine(recipe, timing, refine_settings=refine_settings, movement=movement)
+    chosen = [choice for choice in (layout_choice, device) if choice is not None] + [refinement_choice(added)]
+    layout = layout_choice['chose'] if layout_choice else None
     binding = _binding(recipe)
     if binding is not None and 'identity' in binding:     # a choice of the recipe, not a setting of a module
         recipe = dict(recipe, modules=[{key: value for key, value in item.items() if key != 'identity'}
                                        if item is binding else item for item in recipe['modules']])
     if layout is not None:
         recipe = with_identity(recipe, layout)
-    return dict(recipe, identity=layout, resolved=chosen) if layout else dict(recipe, resolved=chosen)
+    recipe = dict(recipe, refinements=added, refinements_skipped=skipped, resolved=chosen)
+    return dict(recipe, identity=layout) if layout else recipe
 
 
-def preview(recipe, timing, *, resources_given=None):
-    """What :func:`resolve` (and the run's budget) will choose for ``recipe`` at ``timing``, without changing it: the
-    choices ``compose_recipe`` and ``validate_request`` return and the HUD's setup step shows."""
-    found = [choice for choice in (identity_layout(recipe, timing), exclusive(recipe), identity_device(recipe))
-             if choice is not None]
+def preview(recipe, timing, *, resources_given=None, refine_settings=(), movement=None):
+    """What :func:`resolve` (and the run's budget) will choose for ``recipe`` at ``timing``, without running it: the
+    choices ``compose_recipe`` and ``validate_request`` return and the HUD's setup step shows, and the refinements."""
+    layout_choice, device = identity_layout(recipe, timing), identity_device(recipe)
+    _, added, skipped = refine(recipe, timing, refine_settings=refine_settings, movement=movement)
+    found = [choice for choice in (layout_choice, device) if choice is not None] + [refinement_choice(added)]
     if resources_given is not None:
         recipe = dict(recipe, resources=resources_given)
-    return found + [resources(recipe)[1]]
+    return found + [resources(recipe)[1]], dict(added=added, skipped=skipped)
 
 
 def rules(recipe):
     """The setup plan's view (``gamst recipe setup --dry-run``, ``show``): every option with its one-line description,
-    what the recipe sets, and how ``auto`` resolves (identity: per timing; the device: on this host)."""
+    what the recipe sets, and how ``auto`` resolves (identity: per timing; the device: on this host); every rule
+    refinement with its description, parameters, evidence and default."""
+    from ..rules.refinements import available
     binding = _binding(recipe) or {}
     found = {}
     for name, option in OPTIONS.items():
@@ -220,8 +243,10 @@ def rules(recipe):
     device = identity_device(recipe)
     if device is not None:
         found['identity_device'].update(runs_on=device['chose'], by=device['by'])
-    found['exclusive']['recipe'] = binding.get('exclusive', False)
     found['resources']['recipe'] = recipe.get('resources') or {}
+    found['refinements'] = dict(about='measured criteria added when they apply (gamst/rules/refinements/); '
+                                      '--set refine.<id>=off|on, refine.<id>.<param>=VALUE',
+                                available=available())
     return found
 
 

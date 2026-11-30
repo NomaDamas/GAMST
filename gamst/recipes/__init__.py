@@ -1316,6 +1316,7 @@ async def _run_pipeline(recipe, args, human, out):
     # every choice resolved for this run, with who decided and why (gamst/recipes/choices.py)
     resolved = [dict(choice) for choice in recipe.get('resolved', ())] + [budget_choice]
     report['resolved'] = resolved
+    report['refinements'] = [dict(item) for item in recipe.get('refinements', ())]    # gamst/rules/refinements/
     if recipe.get('identity'):
         report['identity'] = recipe['identity']
     pipeline = await build_pipeline(recipe, args, human)
@@ -1345,6 +1346,7 @@ async def _run_pipeline(recipe, args, human, out):
             item.update(chose=face['device'] + (f"/{face['compute_units']}" if face.get('compute_units') else ''),
                         by=face.get('chosen') or item['by'])
     pipeline.notes['resolved'] = resolved
+    pipeline.notes['refinements'] = report['refinements']
     view, idle, live, warned = None, None, None, dict(at=0., seen=set())
     pipeline.notify = lambda text: print(text, file=sys.stderr, flush=True)
 
@@ -2038,11 +2040,15 @@ def _customised(parser, args):
         recipe = with_asr(recipe, args.asr)
     if getattr(args, 'pose', None):
         recipe = with_pose(recipe, args.pose)
-    if getattr(args, 'settings', None):
-        recipe = with_settings(recipe, args.settings)
-    if args.action == 'run':        # how it runs here and now: who each person is (by timing), device, ... (choices.py)
+    from ..rules.refinements import split_settings
+    plain, refine_settings = split_settings(getattr(args, 'settings', None))     # refine.<id>...: rule refinements
+    if plain:
+        recipe = with_settings(recipe, plain)
+    if args.action == 'run':        # how it runs here and now: who each person is (by timing), device, refinements
         from .choices import resolve
-        recipe = resolve(recipe, timing(args), identity=getattr(args, 'identity', None))
+        recipe = resolve(recipe, timing(args), identity=getattr(args, 'identity', None),
+                         refine_settings=[*(recipe.get('refine') or ()), *refine_settings],
+                         movement=getattr(args, 'exemplar', None))
     if getattr(args, 'timing', None) == 'realtime' and not getattr(args, 'realtime', None) and \
             not any(name in LIVE for name in _given(args)):
         args.as_live = True        # a file counted in realtime: given at its own pace, as a camera would

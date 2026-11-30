@@ -514,7 +514,8 @@ class Pipeline:
                                   newest_ms=None, until=None, latency=deque(maxlen=LOG), lag=deque(maxlen=LOG),
                                   busy_ms=0., catch_up=catch_up, todos=deque(), claims=deque(maxlen=64), workers=[],
                                   catch=dict(skips=0, skipped_ms=0, done=0, failed=0, max_pending=0, max_pending_ms=0,
-                                             heard_ms=0, busy_ms=0., wait_ms=deque(maxlen=LOG), todos=deque(maxlen=64)),
+                                             heard_ms=0, busy_ms=0., wait_ms=deque(maxlen=LOG), todos=deque(maxlen=64),
+                                             intervals=0),
                                   slowdown=slowdown)
         if catch_up:
             for source, _ in links:
@@ -918,6 +919,7 @@ class Pipeline:
             took = time.monotonic() - started
             catch['busy_ms'] += 1000 * took
             catch['wait_ms'].append(round(1000 * (time.monotonic() - todo['created'])))
+            catch['intervals'] += 1      # every finished or failed interval (todos keeps the newest 64)
             catch['todos'].append(dict(id=todo['id'], start_ms=todo['start_ms'], end_ms=todo['until_ms'],
                                        from_ms=todo['from_ms'], state=todo['state'], frames=done,
                                        took_ms=round(1000 * took), **({'error': todo['error']} if 'error' in todo else {})))
@@ -1009,6 +1011,7 @@ class Pipeline:
             catch['busy_ms'] += 1000 * took
             catch['heard_ms'] += round(heard)
             catch['wait_ms'].append(round(1000 * (time.monotonic() - todo['created'])))
+            catch['intervals'] += 1      # every finished or failed interval (todos keeps the newest 64)
             catch['todos'].append(dict(id=todo['id'], start_ms=todo['start_ms'], end_ms=todo['end_ms'],
                                        from_ms=todo['from_ms'], state=todo['state'], heard_ms=round(heard),
                                        took_ms=round(1000 * took), **({'error': todo['error']} if 'error' in todo else {})))
@@ -2308,7 +2311,8 @@ class Pipeline:
         return dict(entry['catch_up'], skips=catch['skips'], skipped_ms=catch['skipped_ms'], done=catch['done'],
                     failed=catch['failed'], pending=len(entry['todos']), max_pending=catch['max_pending'],
                     max_pending_ms=catch['max_pending_ms'], heard_ms=catch['heard_ms'], busy_ms=round(catch['busy_ms']),
-                    todo_to_done_ms=_percentiles(catch['wait_ms']), todos=list(catch['todos']))
+                    todo_to_done_ms=_percentiles(catch['wait_ms']), intervals=catch['intervals'],
+                    todos=list(catch['todos']), todos_shown=f"the newest {catch['todos'].maxlen} of {catch['intervals']}")
 
     def status(self):
         """What is connected, on, behind, lost and complete; times are capture times in ms.

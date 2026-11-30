@@ -221,6 +221,8 @@ async def _exemplar(options, context):
                             modality=modality, contract=None if sensor is None else sensor.contract,
                             speaker_bound=modality != 'audio' or speaker_bound(context['modules'], options['name']),
                             capability_id=options.get('capability_id', 'temporal.exemplar_events'),
+                            # set by rule refinements (gamst/rules/refinements/), recorded in the recipe
+                            length_unit=options.get('length_unit'), hand_min_raw_score=options.get('hand_min_raw_score'),
                             **_pose_source(options))
     return dict(module=module, spec=module.spec)
 

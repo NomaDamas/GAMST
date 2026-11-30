@@ -204,10 +204,29 @@ def validate_rule(rule):
     return dict(channels=channels, steps=checked, margin=_finite(rule.get('margin', 0), 'rule.margin', 0, 100))
 
 
-class RuleScorer:
-    """Violation of each step of a validated rule for one frame."""
+BOX_HEIGHT = '__box_height__'     # a key of ``points``: the person's box height, in the same unit as the joints
 
-    def __init__(self, rule):
+
+def check_length_unit(value):
+    """The unit of ``height`` / ``offset`` / ``distance``: None (the shoulder width) or ``{"kind": "body_scale", "k": K}``
+    (max(shoulder width, K x the person's box height); gamst/rules/refinements/body_scale_normalizer.py)."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or value.get('kind') != 'body_scale' or set(value) - {'kind', 'k'}:
+        raise ValueError('length_unit is {"kind": "body_scale", "k": K} (or none: the shoulder width)')
+    k = _finite(value.get('k', .2), 'length_unit.k', 0, 1)
+    return dict(kind='body_scale', k=k)
+
+
+class RuleScorer:
+    """Violation of each step of a validated rule for one frame.
+
+    ``length_unit`` (None: the shoulder width): with ``{"kind": "body_scale", "k": K}`` lengths are divided by
+    max(shoulder width, K x the person's box height) when the box is known (``points[BOX_HEIGHT]``), so a person turned
+    sideways (shoulders nearly on top of each other) does not make every length and speed blow up."""
+
+    def __init__(self, rule, length_unit=None):
+        self.length_unit = check_length_unit(length_unit)
         self.rule = validate_rule(rule)
         self.steps, self.margin = self.rule['steps'], float(self.rule['margin'])
         self._index = {name: i for i, name in enumerate(channel_names(self.rule['channels']))}
@@ -300,6 +319,8 @@ class RuleScorer:
         if any(name not in points for name in shoulders):
             return None
         width = math.dist(points[shoulders[0]], points[shoulders[1]])
+        if self.length_unit is not None and points.get(BOX_HEIGHT):
+            width = max(width, self.length_unit['k'] * float(points[BOX_HEIGHT]))
         if width <= 0:
             return None
         a, b = (points[name] for name in argument)

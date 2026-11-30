@@ -59,16 +59,25 @@ def example_ranges(examples):
 
 def occurrences(events, start_ms, bindings=None):
     """The counted occurrences of a run's events, in seconds from ``start_ms``: one per ``exemplar.matched``, ended where
-    its ``exemplar.ended`` says (same track and index), with ``who`` resolved from ``bindings`` when given (retroactive)."""
+    its ``exemplar.ended`` says (the same track and the same start), with ``who`` resolved from ``bindings`` when given
+    (retroactive).
+
+    An end is paired by (track, start), not by (track, index): with the upstream person-track lane, L1 and every L2
+    interval keep the same track ids and each lane numbers its matches from 1, so one (track, index) held 2-5 ends and
+    the last one stretched events by 4-10 s (docs/measurements/counting-gaps-analysis-2026-12-01.md)."""
     from ..providers.person_binding import intervals_of, resolve
     intervals = intervals_of(bindings) if bindings is not None else None
-    ended = {(item.get('track_id'), item.get('track_index', item.get('index'))): item for item in events
-             if item.get('event') == 'exemplar.ended'}
+    ended = {}
+    for item in events:
+        if item.get('event') == 'exemplar.ended':
+            key = (item.get('track_id'), item.get('start_ms'))
+            if key not in ended or item['end_ms'] < ended[key]['end_ms']:      # one start, one end (the earliest)
+                ended[key] = item
     found = []
     for item in events:
         if item.get('event') != 'exemplar.matched':
             continue
-        end = ended.get((item.get('track_id'), item.get('track_index', item.get('index'))), item)
+        end = ended.get((item.get('track_id'), item.get('start_ms')), item)
         who = item.get('who') or 'unknown'
         if intervals is not None:
             who = resolve(dict(track_id=item.get('track_id'), end_ms=item['end_ms']), intervals) or 'unknown'

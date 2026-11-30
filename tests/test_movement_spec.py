@@ -682,6 +682,10 @@ class RecipeTest(unittest.TestCase):
                                  '--headless', '--truth', str(truth), '--store', store)
         self.assertEqual(report['score']['counted'], 4)
         self.assertEqual(report['pipeline']['modules']['exemplar']['state']['reference_id'], saved['id'])
+        # the rule refinements the run added, and why (gamst/rules/refinements/): examples only, no rule lengths
+        self.assertEqual([item['id'] for item in report['refinements']], ['photo_is_person'])
+        self.assertEqual(report['pipeline']['notes']['refinements'], report['refinements'])
+        self.assertIn('refinements', [item['choice'] for item in report['resolved']])
         rows = recipes.main(['export', '--store', store, '--event', 'exemplar.matched', '--out', str(self.tmp / 'e.jsonl')])
         lines = [json.loads(line) for line in (self.tmp / 'e.jsonl').read_text().splitlines()]
         self.assertEqual((len(rows), len(lines)), (4, 4))

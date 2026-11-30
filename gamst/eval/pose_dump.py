@@ -157,24 +157,25 @@ def binding_events(dump):
     return [event for kind, _, payload in dump['frames'] if kind == 'binding' for event in payload]
 
 
-def counter_for(value, *, label='movement', min_hold_ms=200):
-    """A per-track counter of ``value`` (a movement file's content), as the recipe builds it for RTMW poses."""
+def counter_for(value, *, label='movement', min_hold_ms=200, length_unit=None):
+    """A per-track counter of ``value`` (a movement file's content), as the recipe builds it for RTMW poses
+    (``length_unit``: as the body_scale_normalizer rule refinement sets it, gamst/rules/refinements/)."""
     from ..pipeline import reference_id
     from ..providers.rtmw_pose import COCO_WHOLEBODY_BODY, MIN_VISIBILITY
     from ..providers.track_exemplar import TrackExemplar
     counter = TrackExemplar(reference='exemplar', mapping=COCO_WHOLEBODY_BODY, min_visibility=MIN_VISIBILITY,
-                            min_hold_ms=min_hold_ms)
+                            min_hold_ms=min_hold_ms, length_unit=length_unit)
     reference = dict(kind='exemplar', value=value, label=value.get('label') or label, id=reference_id(value), revision=1,
                      from_ms=0)
     counter._adopt(counter.prepare(reference), 0)
     return counter
 
 
-def replay(dump, value, *, label='movement', min_hold_ms=200, until_ms=None):
+def replay(dump, value, *, label='movement', min_hold_ms=200, until_ms=None, length_unit=None):
     """Every event (``exemplar.matched`` and ``exemplar.ended``) the counter gives for ``value`` on the recorded frames."""
     from ..plugins import InputFrame
     from ..private_payload import PrivatePoses
-    counter = counter_for(value, label=label, min_hold_ms=min_hold_ms)
+    counter = counter_for(value, label=label, min_hold_ms=min_hold_ms, length_unit=length_unit)
     indices, events = dump['header']['indices'], []
     for kind, ts, payload in dump['frames']:
         if until_ms is not None and ts > until_ms:
