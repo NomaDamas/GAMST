@@ -357,7 +357,7 @@ class PersonTracks(PersonBinding):
         self._base = None
         self.lane_counts = dict(frames=0, detections=0, waited=0, not_waited=0, slow_scoring=0, slow_detection=0,
                                 max_lag_ms=0, busy_ms=0., lag_ms=deque(maxlen=4096), first_ms=None, last_ms=None,
-                                jumps=0)
+                                jumps=0, detect_ms=0., flow_ms=0., track_ms=0., binding_ms=0., scores_wait_ms=0.)
         self._pipeline, self._owned, self._stream = None, None, None
         self._face_confirmed = {}        # person id -> the last frame a face confirmed them (catch_up_from)
         super().__init__(face, body, **options)
@@ -484,13 +484,17 @@ class PersonTracks(PersonBinding):
         due = not self._boxes_now or self._detected_ms is None or not every or ts - self._detected_ms >= every \
             or ts < self._detected_ms or previous is None
         if due:
+            started = time.monotonic()
             found = await self.detector.detect(image, ts) if self.detector is not None else []
+            self.lane_counts['detect_ms'] += 1000 * (time.monotonic() - started)
             self._detected_ms = ts
             self.lane_counts['detections'] += 1
             boxes = [tuple(box) for box in found][:self.max_poses]
             self._boxes_now = boxes
             return boxes, True
+        started = time.monotonic()
         moved = [box for box in self.flow.move(previous, gray, self._boxes_now) if box is not None]
+        self.lane_counts['flow_ms'] += 1000 * (time.monotonic() - started)
         self._boxes_now = moved
         return moved, False
 
@@ -537,7 +541,9 @@ class PersonTracks(PersonBinding):
             if cut is not None:
                 self._pending_cuts.append(cut)
         boxes, detected = await self._find(image, ts, slow_detection)
+        started = time.monotonic()
         tracked = self._associate(boxes, ts, frame.subject_id)
+        counts['track_ms'] += 1000 * (time.monotonic() - started)
         poses = [dict(frame_pose_index=index, bbox=bbox, keypoint_set='box', landmarks=[], track_id=track,
                       image_width=int(image.shape[1]), image_height=int(image.shape[0]))
                  for index, (track, _, bbox) in enumerate(tracked)]
@@ -546,7 +552,9 @@ class PersonTracks(PersonBinding):
             self.table.put(ts, [dict(track_id=track, box=tuple(round(value, 6) for value in box), detected=detected)
                                 for track, box, _ in tracked], live=not getattr(self, '_forked', False))
         self._frame_poses = poses       # a face another box holds better is not this track's (_BoxRegion)
+        started = time.monotonic()
         value = await self._frame(ts, poses, image)
+        counts['binding_ms'] += 1000 * (time.monotonic() - started)
         boxes_of = {track: bbox for track, _, bbox in tracked if track}
         for entry in value.get('tracks') or ():
             if entry.get('track_id') in boxes_of:
@@ -568,6 +576,8 @@ class PersonTracks(PersonBinding):
         counts = dict(self.lane_counts)
         lags = sorted(counts.pop('lag_ms'))
         span = (counts['last_ms'] - counts['first_ms']) if counts['first_ms'] is not None else 0
+        for key in ('detect_ms', 'flow_ms', 'track_ms', 'binding_ms', 'scores_wait_ms'):
+            counts[key] = round(counts[key])
         counts.update(busy_ms=round(counts['busy_ms']),
                       busy_per_frame_ms=round(counts['busy_ms'] / counts['frames'], 2) if counts['frames'] else None,
                       real_time_factor=round(counts['busy_ms'] / span, 3) if span else None,

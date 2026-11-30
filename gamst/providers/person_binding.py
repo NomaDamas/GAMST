@@ -1306,7 +1306,11 @@ class PersonBinding:
             self._boxes[track] = pose['bbox']
             self._request(track, pose, image, ts)
         if self.wait_for_scores:
+            import time
+            started = time.monotonic()
             await self._wait_scores()
+            if hasattr(self, 'lane_counts'):        # person_tracks: how long its frames waited for their scores
+                self.lane_counts['scores_wait_ms'] += 1000 * (time.monotonic() - started)
         flat = []
         for item in events:
             flat.extend(item if isinstance(item, list) else [item] if item else [])
