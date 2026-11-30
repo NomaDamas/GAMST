@@ -285,6 +285,7 @@ COREML_UNITS = ('CPUAndGPU', 'ALL', 'CPUOnly', 'CPUAndNeuralEngine')
 # identity-coreml-2026-11-30.md): CPUAndGPU gave the CPU's embeddings and decisions; ALL (with the Neural Engine) and
 # CPUOnly are options.
 COREML_DEFAULT_UNITS = 'CPUAndGPU'
+COREML_DISABLED_OPTIMIZERS = ('MatMulAddFusion',)
 
 
 def onnx_session(path, *, device='cpu', compute_units=COREML_DEFAULT_UNITS, cache_dir=None, providers=None,
@@ -311,8 +312,15 @@ def onnx_session(path, *, device='cpu', compute_units=COREML_DEFAULT_UNITS, cach
         sha256 = sha256 or _verify(path, None)
         clear_dead_coreml_temp()
         # bytes have no path for ONNX Runtime to key its cache on: the key is the file's digest (alphanumeric only)
-        source, _ = split_rank5_gathers(Path(path).read_bytes(), cache_key=f'gamst{sha256[:32]}split')
-        providers = coreml_providers(compute_units, coreml_cache(path, cache_dir), sha256, f'split-{free_size}')
+        source, _ = split_rank5_gathers(Path(path).read_bytes(), cache_key=f'gamst{sha256[:32]}nofuse')
+        providers = coreml_providers(compute_units, coreml_cache(path, cache_dir), sha256, f'nofuse-{free_size}')
+        # ONNX Runtime's MatMul + Add fusion makes Gemm nodes whose weights the CoreML EP writes transposed into the
+        # model text instead of its weight file: off, LVFace-B compiled to 1.3 GB instead of 1.9 GB (PersonViT-B 0.65
+        # instead of 1.6), loaded in 16-18 s instead of 47 and ran 11.8 instead of 14.5 ms, the output the same
+        # (docs/measurements/identity-coreml-2026-11-30.md). CoreML compiles the graph itself.
+        extra = dict(disabled_optimizers=list(COREML_DISABLED_OPTIMIZERS))
+    else:
+        extra = {}
     options = onnxruntime.SessionOptions()
     probe = onnxruntime.InferenceSession(source, providers=['CPUExecutionProvider'])
     for item in probe.get_inputs():     # one crop per call: a fixed batch, which CoreML compiles whole
@@ -323,7 +331,7 @@ def onnx_session(path, *, device='cpu', compute_units=COREML_DEFAULT_UNITS, cach
     if providers is None and device == 'cuda':
         from .rtmw_pose import cuda_session
         return cuda_session(path, options)
-    return onnxruntime.InferenceSession(source, options, providers=providers or ['CPUExecutionProvider'])
+    return onnxruntime.InferenceSession(source, options, providers=providers or ['CPUExecutionProvider'], **extra)
 
 
 # ---------------------------------------------------------------- identity gallery and embedding backends

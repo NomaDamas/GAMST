@@ -595,6 +595,8 @@ def identity_device(config, options, context=None):
     given = {key: options[key] for key in IDENTITY_SETTINGS if key in (options or {})}
     if given:
         config.update(given)
+        if 'device' not in given and 'device' not in config:      # CoreML units name CoreML
+            config['device'] = 'coreml'
         return config, 'set'
     if 'device' in config:
         return config, 'profile'

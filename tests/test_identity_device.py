@@ -40,12 +40,26 @@ class HostChoice(unittest.TestCase):
         self.assertNotIn('compute_units', config)
         config, chosen = parts.identity_device(FACE, dict(device='coreml', compute_units='ALL'), mac)
         self.assertEqual((config['device'], config['compute_units'], chosen), ('coreml', 'ALL', 'set'))
+        config, chosen = parts.identity_device(FACE, dict(compute_units='ALL'), mac)
+        self.assertEqual((config['device'], config['compute_units'], chosen), ('coreml', 'ALL', 'set'))
         config, chosen = parts.identity_device(dict(FACE, device='cpu'), {}, mac)
         self.assertEqual((config['device'], chosen), ('cpu', 'profile'))
         config, chosen = parts.identity_device(FACE, {}, dict(onnx_device=onnx_device(CUDA)))
         self.assertEqual((config['device'], chosen), ('cuda', 'auto: NVIDIA GPU'))
         self.assertNotIn('compute_units', config)
         self.assertEqual(parts.identity_device(FACE, {}, dict(onnx_device=onnx_device(LINUX_CPU)))[0]['device'], 'cpu')
+
+
+class Plan(unittest.TestCase):
+    def test_the_setup_plan_says_where_the_identity_models_will_run(self):
+        from gamst.crew.setup import make_plan
+        base = dict(python='3.11.13', ram_bytes=32 << 30, vram_bytes=0, disk_free_bytes=100 << 30)
+        roles = {'vision.face_identity': 'lvface.b', 'vision.body_identity': 'personvit.vitb_msmt17'}
+        for host, device in ((MAC, 'coreml'), (dict(CUDA, vram_bytes=24 << 30), 'cuda'), (LINUX_CPU, 'cpu')):
+            plan = make_plan(roles=roles, dependencies=False, hardware=dict(base, **host))
+            for role in roles:
+                self.assertEqual(plan['roles'][role]['runs_on']['device'], device, (host, role))
+                self.assertNotIn('device', plan['roles'][role]['config'])     # chosen again by the run on its host
 
 
 class Opening(unittest.TestCase):
@@ -152,11 +166,12 @@ class Rewrite(unittest.TestCase):
 @unittest.skipUnless(protobuf(), 'protobuf is needed (it comes with ONNX Runtime)')
 class CoreMLSession(unittest.TestCase):
     def test_coreml_gets_the_rewritten_graph_and_one_cache_folder_per_model_unit_and_size(self):
-        made = []
+        made, disabled = [], []
 
         class Session:
-            def __init__(self, source, options=None, providers=None):
+            def __init__(self, source, options=None, providers=None, disabled_optimizers=None):
                 made.append((source, providers))
+                disabled.append(disabled_optimizers)
 
             def get_inputs(self):
                 return [SimpleNamespace(shape=['batch', 3, 112, 112])]
@@ -172,13 +187,14 @@ class CoreMLSession(unittest.TestCase):
             person_match.onnx_session(weights, device='coreml', cache_dir=Path(folder) / 'cache', sha256='ab' * 32)
             source, providers = made[-1]
             self.assertIsInstance(source, bytes)
-            self.assertIn(b'gamst' + b'ab' * 16 + b'split', source)
+            self.assertIn(b'gamst' + b'ab' * 16 + b'nofuse', source)
             name, options = providers[0]
             self.assertEqual((name, options['MLComputeUnits'], options['ModelFormat']),
                              ('CoreMLExecutionProvider', 'CPUAndGPU', 'MLProgram'))
-            self.assertEqual(Path(options['ModelCacheDirectory']).name, 'abababababababab-CPUAndGPU-split-1')
+            self.assertEqual(Path(options['ModelCacheDirectory']).name, 'abababababababab-CPUAndGPU-nofuse-1')
             self.assertEqual(providers[-1], 'CPUExecutionProvider')
             self.assertIn(('free', 'batch', 1), made)
+            self.assertEqual(disabled[-1], ['MatMulAddFusion'])
             made.clear()
             person_match.onnx_session(weights, device='cpu')
             self.assertEqual(made[-1], (str(weights), ['CPUExecutionProvider']))

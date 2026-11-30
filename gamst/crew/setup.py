@@ -162,6 +162,9 @@ def detect_hardware():
     }
 
 
+ONNX_IDENTITY_PROFILES = ("face.embedding", "body.embedding")     # SCRFD + LVFace, PersonViT / OSNet (ONNX Runtime)
+
+
 def onnx_device(hardware=None):
     """Where the ONNX identity models (SCRFD, LVFace, PersonViT) run on this host, the same weights everywhere:
     ``{"device", "compute_units", "host"}``. Apple silicon: CoreML on the GPU (``CPUAndGPU``, fp32: on the owner's
@@ -347,6 +350,9 @@ def make_plan(goals=(), overrides=(), hardware=None, *, roles=None, dependencies
         if "device" in selection["config"] or model in device_models:
             selection["config"]["device"] = device
         selection.update({"model": model, "role": role_id})
+        if selection.get("provider_profile") in ONNX_IDENTITY_PROFILES:
+            # not written into the config: the run chooses again on its own host (perception_parts.identity_device)
+            selection["runs_on"] = onnx_device(host)
         roles[role_id] = selection
 
     ram = sum(item["resources"]["ram_bytes"] for item in roles.values())
