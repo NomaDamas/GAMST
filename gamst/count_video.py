@@ -42,6 +42,7 @@ HOLD_MAX_S = 30.
 
 
 EN_PHRASES = [
+    ('시연과 거리', 'distance to demo'), ('체공', 'air'), ('회전', ' turns'),
     ('영상 끝 · 검증이 마지막 말을 정하는 중', 'Video ended · verifying the last words'),
     ('들림 즉시 · 잠정 L1 · 정정은 결정된 순간에', 'Heard at once · L1 provisional · corrections when decided'),
     ('말한 순간 기준 · 최종 결과', 'Shown when said · final result'),
@@ -597,6 +598,11 @@ def count_detail(event, state=None, step=None):
         return f"+{event['delay_ms']}ms 뒤 충돌음"
     if 'speaker_score' in event:
         return f"목소리 점수 {event['speaker_score']:.2f}"
+    if isinstance(event.get('turns'), (int, float)):      # sports.spin
+        air = f" · 체공 {event['airtime_ms'] / 1000:.2f}초" if isinstance(event.get('airtime_ms'), (int, float)) else ''
+        return f"{event['turns']:g}회전{air}"
+    if isinstance(event.get('best_distance'), (int, float)):     # exemplar matcher
+        return f"시연과 거리 {event['best_distance']:.3f}"
     return ''
 
 
