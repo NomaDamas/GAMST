@@ -5,9 +5,10 @@
 
 GolfDB gives each swing as a clip (``videos_160/<id>.mp4``, 160x160) with eight labelled events (address, toe-up,
 mid-backswing, top, mid-downswing, impact, mid-follow-through, finish). For each group of one golfer, one camera view
-and real-time speed (``slow == 0``) with at least ``--per-group + 1`` swings:
+and real-time speed (``slow == 0``) with at least ``--per-group + 2`` swings:
 
-1. the first swing, address to finish, is the demonstration (``gamst recipe enroll swing --video demo.mp4@s-e``);
+1. the first two swings, address to finish, are the demonstration (``gamst recipe enroll swing --video demo1.mp4@s-e
+   --video demo2.mp4@s-e``; two, as in the RepCount bench, so the thresholds come from how far apart they are);
 2. the next ``--per-group`` swings are joined into one video (each clip scaled to 480x480, 30 fps, no gap) and run with
    ``gamst recipe run swing --exemplar``;
 3. each ``exemplar.matched`` event is matched one to one to a labelled swing when its end lies between that swing's
@@ -85,14 +86,17 @@ def one(group, items, args, extra):
     out = Path(args.out) / group
     out.mkdir(parents=True, exist_ok=True)
     clips = Path(args.golfdb) / 'videos_160'
-    demo, tests = items[0], items[1:args.per_group + 1]
+    demos, tests = items[:2], items[2:args.per_group + 2]
     example = out / 'exemplar.json'
     if not example.exists():
-        joined([clips / f"{demo['id']}.mp4"], out / 'demo.mp4')
-        fps, _ = probe(clips / f"{demo['id']}.mp4")
-        span = f"{demo['events']['address'] / fps:.3f}-{(demo['events']['finish'] + 1) / fps:.3f}"
-        code = subprocess.call([sys.executable, '-c', RUN, 'enroll', 'swing', '--stack', args.stack, '--video',
-                                f"{out / 'demo.mp4'}@{span}", '--mode', 'sequence', '--name', 'swing', '--out', str(example),
+        given = []
+        for n, demo in enumerate(demos):
+            joined([clips / f"{demo['id']}.mp4"], out / f'demo{n}.mp4')
+            fps, _ = probe(clips / f"{demo['id']}.mp4")
+            span = f"{demo['events']['address'] / fps:.3f}-{(demo['events']['finish'] + 1) / fps:.3f}"
+            given += ['--video', f"{out / f'demo{n}.mp4'}@{span}"]
+        code = subprocess.call([sys.executable, '-c', RUN, 'enroll', 'swing', '--stack', args.stack, *given,
+                                '--mode', 'sequence', '--name', 'swing', '--out', str(example),
                                 *extra], stdout=open(out / 'enroll.log', 'w'), stderr=subprocess.STDOUT)
         if code or not example.exists():
             return dict(group=group, error='enroll failed (enroll.log)')
@@ -118,7 +122,7 @@ def one(group, items, args, extra):
             error, i = min(options)
             used.add(i)
             errors.append(round(ends[i] - swing['finish'], 3))
-    return dict(group=group, demo=demo['id'], tests=[item['id'] for item in tests], true=len(truth), counted=len(ends),
+    return dict(group=group, demo=[demo['id'] for demo in demos], tests=[item['id'] for item in tests], true=len(truth), counted=len(ends),
                 matched=len(used), end_minus_finish_s=errors, exit_code=code, wall_s=round(wall, 1),
                 run_s=report.get('run_s'), seconds=round(starts[-1][0] + probe(clips / f"{tests[-1]['id']}.mp4")[1]
                                                          / starts[-1][1], 1), complete=report.get('complete'))
@@ -139,7 +143,7 @@ def main(argv=None):
         if item['slow'] == 0 and item['view'] in ('face-on', 'down-the-line'):
             groups[(item['player'], item['view'])].append(item)
     chosen = sorted(((key, sorted(items, key=lambda x: x['id'])) for key, items in groups.items()
-                     if len(items) > args.per_group), key=lambda pair: (-len(pair[1]), pair[0]))[:args.groups]
+                     if len(items) >= args.per_group + 2), key=lambda pair: (-len(pair[1]), pair[0]))[:args.groups]
     results = []
     for (player, view), items in chosen:
         result = one(f"{player.lower().replace(' ', '_')}-{view}", items, args, extra)
