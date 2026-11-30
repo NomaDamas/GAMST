@@ -1,4 +1,4 @@
-# The identity models on CoreML: same weights, measured equal, faster (2026-11-30)
+# The identity models on CoreML: same weights, the same results, a shorter identity wait (2026-11-30)
 
 Branch `perf/identity-coreml` from Main (`feat/humansense-20261112-154922` after #384). This Mac (Apple silicon,
 macOS 15.6, ONNX Runtime 1.32.0 in the `rtmlib` environment). Owner clips 관제탑 and 맨까송, truth v2
@@ -38,7 +38,7 @@ fp32)로 옮겼습니다. 결과(임베딩, 얼굴 찾기, 누구인지 판단, 
   | RTF (post) | 1.30 / 1.78 | **1.33** | 1.56 / 1.87 | **1.36** |
   | 얼굴·몸 작업자 CPU 시간 | 2,389 / 3,565 s | **110 s** | 543 s | **29 s** |
 
-  CPU 칸의 두 숫자는 다른 날·다른 부하(부하 10.0 / 15.7, 8.6)의 CPU 실행입니다. CoreML 실행의 부하는 3.9-5.0이었습니다.
+  CPU 칸의 두 숫자는 같은 날 다른 시간·다른 부하(부하 10.0 / 15.7, 8.6)의 CPU 실행입니다. CoreML 실행의 부하는 3.9-5.0이었습니다.
   관제탑은 조용한 CPU 실행(43.4 ms)과 비교하면 벽시계가 줄지 않았습니다: post는 이제 포즈(같은 GPU)가 속도를 정합니다.
 - **사람 수별 (관제탑, 포즈 / 얼굴·몸 대기 / 단계 합, ms):** 1명 17.7 / 3.1 / 29.2, **2명 34.4 / 6.8 / 50.7**,
   3명 51.1 / 10.9 / 73.5, 4명 68.3 / 20.0 / 101.7 (CPU: 2명 30.3 / 20.3 / 59.5). **2명은 아직 33 ms 안에 안 들어갑니다**
@@ -49,7 +49,7 @@ fp32)로 옮겼습니다. 결과(임베딩, 얼굴 찾기, 누구인지 판단, 
 - **자동 선택:** Apple silicon이면 CoreML(CPUAndGPU), NVIDIA GPU가 있으면 CUDA, 그 밖에는 CPU. `--set
   person_binding.device=cpu`로 바꿀 수 있고, `get_pipeline`·보고서·HUD에 어디서 도는지 나옵니다.
 - **디스크:** CoreML 캐시가 2.0 GB입니다(LVFace 1.3 GB). 오늘 이 Mac은 빈 공간이 4.7-8.2 GB를 오가서(스왑, 다른 작업),
-  실행마다 7.6 GB가 비기를 기다렸다가 돌리고, 5.1 GB 아래로 내려가면 멈추고 제 캐시를 지웠습니다.
+  실행마다 7.6 GB가 비기를 기다렸다가 돌리고, 5.1 GB 아래로 내려가면 멈추고 제 캐시를 지우게 했습니다. **그런데 관제탑 실시간 실행(16:29-17:01) 동안 그 감시가 꺼져 있어서(앞 실행이 남긴 파일 때문), 스왑이 커지며 빈 공간이 3.8 GB까지 내려갔습니다(5 GB 기준 아래). 20:25에 보고 제 캐시를 지워 5.1 GB로 돌렸습니다.**
 - **#386(identity stitch)은 Main에 없어서 이 측정에 들어가지 않았습니다.** #385의 `cuda` 장치 코드는 이 브랜치에
   cherry-pick했습니다.
 
