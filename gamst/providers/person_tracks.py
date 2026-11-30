@@ -549,7 +549,7 @@ class PersonTracks(PersonBinding):
                  for index, (track, _, bbox) in enumerate(tracked)]
         mine = self._owned is None or self._owned[0] <= ts <= self._owned[1]
         if mine:
-            self.table.put(ts, [dict(track_id=track, box=tuple(round(value, 6) for value in box), detected=detected)
+            self.table.put(ts, [dict(track_id=track, box=tuple(round(float(value), 6) for value in box), detected=detected)
                                 for track, box, _ in tracked], live=not getattr(self, '_forked', False))
         self._frame_poses = poses       # a face another box holds better is not this track's (_BoxRegion)
         started = time.monotonic()

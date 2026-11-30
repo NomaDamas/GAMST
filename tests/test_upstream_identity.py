@@ -307,6 +307,24 @@ class PersonTracksTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(module.catch_up_from(58_000), 43_000)           # after the cut: not before it
 
 
+class UpstreamPoseOutputTest(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(HAS_CV, 'needs numpy and opencv')
+    async def test_a_pose_of_a_moved_box_is_plain_json_with_the_person_box_and_its_track(self):
+        import json
+        from gamst.private_payload import poses_of, public_pose
+        from gamst.providers.person_tracks import TrackTable
+        table = TrackTable()
+        box = tuple(np.float32(value) for value in BOX)      # the flow tracker's boxes are NumPy numbers
+        table.put(1000, [dict(track_id='t1', box=box, detected=False)])
+        pose = pose_module(table, Remote())
+        image = np.zeros((400, 400, 3), np.uint8)
+        output = await pose.process(InputFrame(image, 'video', 1000))
+        found = poses_of(output[-1].data)[0]
+        json.dumps([public_pose(found)])                      # what is committed must be plain JSON
+        self.assertEqual((found['track_id'], found['track_scope']), ('t1', 'run'))
+        self.assertAlmostEqual(found['bbox']['width'], BOX[2] - BOX[0], places=5)   # the person's box, not the crop
+
+
 # ---------------------------------------------------------------- lanes
 
 @unittest.skipUnless(HAS_CV, 'needs numpy and opencv')

@@ -445,7 +445,7 @@ class RTMWPosePlugin(PerceptionPlugin):
             if len(poses) != len(items):
                 raise ValueError(f'rtmw.pose answered {len(poses)} poses for {len(items)} boxes')
             for pose, entry in zip(poses, items):
-                x0, y0, x1, y1 = entry['box']       # the person's box (the upstream one), not the grown crop
+                x0, y0, x1, y1 = (float(value) for value in entry['box'])     # the person's box, not the grown crop
                 pose['bbox'] = dict(x=x0, y=y0, width=x1 - x0, height=y1 - y0)
                 who, person = self.tracks.who(entry['track_id'], frame.timestamp_ms) if entry['track_id'] else (None, None)
                 pose.update(track_id=entry['track_id'], track_scope='run', association_quality='upstream'
