@@ -346,6 +346,8 @@ def render(report, video, out, *, title, count, other=None, support=None, count_
     import numpy as np
     hud = hud_timeline(report, count, other, at_spoken=at_spoken)
     counted, others = load_events(report, count), load_events(report, other)
+    if start:       # a cut: the count starts at its first frame
+        counted, others = [e for e in counted if e['t'] >= start], [e for e in others if e['t'] >= start]
     if hud is not None:
         counted, others = [], []
     if support:     # another module's word on each counted event (e.g. whether it made a sound)
