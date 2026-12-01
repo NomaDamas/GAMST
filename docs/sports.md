@@ -165,6 +165,8 @@ docs/measurements/sports-2026-11-28.md and each recipe's `measured`.
 Realtime numbers are measured on the owner's Mac only (realtime depends on the device); post numbers may run on GCP.
 Downloads (weights, dataset parts) are listed with file name, source and size and approved before they happen.
 
+Practical value and direction: docs/sports-direction.md.
+
 ## 10. Not built yet
 
 WASB ball model (5 sports), TrackNetV3 InpaintNet (post), CAMELTrack and appearance ReID for BoT-SORT, MCP

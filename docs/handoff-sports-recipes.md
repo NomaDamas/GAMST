@@ -3,7 +3,12 @@
 Worktree `.local-run/wt-sports`. Branched from Main at `e137433`, then rebased onto PR #373 (`feat/realtime-pose`,
 `278b8d4`) on the owner's OK (2026-11-28): the PR is stacked on #373 and is retargeted to Main when #373 merges.
 
-## 0e. State on 2026-12-01, later — read first
+## 0f. Closed on 2026-12-07 — read first
+
+- Merged into Main. Sports work stops here; what it is worth and the next step (a thesis test before any more sports
+  work) are in docs/sports-direction.md.
+
+## 0e. State on 2026-12-01, later
 
 - M4 swing (GolfDB, 40 swings after a two-swing demonstration): sota precision 0.96 / recall 0.63; ultralytics
   0.64 / 0.18. M5 body-rotation (FS-Jump3D, 60 jumps against the capture): camera 7 within half a turn 0.87-0.88,
