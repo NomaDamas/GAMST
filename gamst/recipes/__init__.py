@@ -830,12 +830,13 @@ async def choose_models(recipe, args):
 
     Each measured module is built on its own and closed again before the run's Pipeline is built: a fallback of the
     same part commits the same capability with another contract, which one Gamst cannot register twice."""
+    if timing(args) != 'realtime' or not any(item['use'] in MEASURED_PARTS and item.get('choose')
+                                             for item in recipe['modules']):
+        return []       # nothing to measure: numpy and the models are not needed (a core install has no numpy)
     import time
     import numpy as np
     from ..capabilities import SensorMetadata
     from ..plugins import InputFrame
-    if timing(args) != 'realtime':
-        return []
     choices = []
     context = dict(recipe=recipe, timing='realtime', worker_python=getattr(args, 'worker_python', None),
                    installed=lambda item: installed(recipe, item, getattr(args, 'profile', None)))
