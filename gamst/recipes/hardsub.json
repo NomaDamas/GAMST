@@ -1,0 +1,18 @@
+{
+  "name": "hardsub",
+  "summary": "Burned-in (hard) subtitles of a video as timestamped lines: subtitle bands found by themselves, OCR only when a band changes, lines with a start and an end; SRT, WebVTT and JSONL (AutoRAG corpus rows) with --out.",
+  "skill": "skills/gamst-hardsub/SKILL.md",
+  "hardware": {
+    "min_fps": null,
+    "camera": "a video file (post: bands are found from samples over the whole file first) or a camera (bands are found while it runs)",
+    "compute": "CPU, ONNX Runtime with 2 threads; real-time factor measured on an Apple M2 Pro in docs/hardsub.md"
+  },
+  "inputs": [{"id": "camera", "use": "camera", "sources": ["video", "camera", "take"]}],
+  "modules": [
+    {"name": "hardsub", "use": "hardsub", "fps": 10, "region": "auto", "consumes": ["camera"]}
+  ],
+  "view": "count",
+  "records": ["vision.hardsub"],
+  "limits": "Korean and English text (PP-OCRv5 Korean recogniser); one row of text per line (a two-row caption is two lines); text animated in (zoom, fade) or shorter than 0.3 s is missed; a band is found only where at least 3 different confident lines stay put; jamo-only words (ㅅㄲ) are read as syllables; captions in panels of stacked lines are left out",
+  "measured": "2026-12-01, Claude-made reference (not owner-approved), in-sample, docs/hardsub.md: 맨까송 lyrics recall 1.00, precision 0.92, exact 0.75, CER 0.070 of found lines, start error mean 0.06 s; the last 18 s of 관제탑 4 of 6 lines; a clip with no captions: 0 lines; real-time factor 1.1-1.7 on an M2 Pro (discovery included)"
+}
