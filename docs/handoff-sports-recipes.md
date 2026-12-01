@@ -12,6 +12,8 @@ Worktree `.local-run/wt-sports`. Branched from Main at `e137433`, then rebased o
 - Test videos: 63, one per run, rendered on the VM with `count_video` and kept local in
   `.local-run/try-it/testbed/sports/videos/` (not uploaded; licences). One promo per recipe in `.../videos/promo/`,
   waiting for the owner's choice of where it goes.
+- VM stopped after the renders (2026-12-01); run outputs (summaries, reports, exemplars) copied to
+  `.local-run/try-it/testbed/sports/gcp-m1/`. The VM disk still holds the datasets and runs.
 - Still open: padel data (Zenodo refuses cloud addresses; not bypassed), SoccerNet BAS (waiting for HF approval and
   the owner's `HF_TOKEN`), billiards (no labelled public data), camera 1 of body-rotation, extra jump events.
 
