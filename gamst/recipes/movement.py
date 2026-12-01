@@ -26,7 +26,8 @@ SOURCES = ('camera', 'video', 'take', 'audio', 'microphone', 'iphone', 'sensor')
 PROPOSALS = 'gamst-movement-proposals.json'
 FEATURES = ('vision.pose_channels', 'audio.voice_channels')
 FEATURES_OF_POSES = ('pose-channels',)
-FEATURE_PARTS = ('mediapipe-pose', 'mediapipe-graph', 'sapiens2-pose', 'rtmw-pose', 'pose-channels', 'prosody', 'voice-channels')
+FEATURE_PARTS = ('mediapipe-pose', 'mediapipe-graph', 'sapiens2-pose', 'rtmw-pose', 'yolo26-pose', 'pose-channels', 'prosody',
+                 'voice-channels')
 
 
 @dataclass

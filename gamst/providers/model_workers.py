@@ -24,6 +24,8 @@ profile                    worker (real model)                                  
 ``faster_whisper.align``    Whisper forced alignment of a given transcript       ``RemoteAligner``
 ``sapiens2.pose``          Sapiens2 + YOLOX (transformers port, opt-in licence) ``RemotePose``
 ``rtmw.pose``              RTMW whole-body + YOLOX (rtmlib ONNX)                ``RemoteRTMW``
+``ultralytics.pose``       YOLO26-pose, 17 COCO keypoints (ultralytics)         ``RemoteUltralyticsPose``
+``image.embedding``        SigLIP image embedding (player crops, team split)    ``RemoteEmbedder``
 =========================  ==================================================  ====================
 
 ``active_speaker.lightasd`` (Light-ASD: face crops and sound -> speaking logits) answers ``RemoteActiveSpeaker``.
@@ -65,6 +67,11 @@ FIELDS = {
                             OutputField('frames', 'integer', required=False),
                             OutputField('benchmark', 'object', required=False),
                             OutputField('boxes', 'array', required=False))),
+    'ultralytics.pose': ('video', (OutputField('poses', 'array'), OutputField('model', 'string'),
+                                   OutputField('image_width', 'integer'), OutputField('image_height', 'integer'),
+                                   OutputField('frames', 'integer', required=False),
+                                   OutputField('benchmark', 'object', required=False))),
+    'image.embedding': ('video', EMBEDDING),
     'active_speaker.lightasd': ('video', (OutputField('scores', 'array'),)),
 }
 PROFILES = frozenset(FIELDS)
@@ -76,7 +83,8 @@ def model_id(profile, config):
     if type(digest) is not str or re.fullmatch('[0-9a-f]{64}', digest) is None:
         raise ValueError(f'{profile} needs the sha256 of its weight file')
     name = {'face.embedding': 'lvface', 'body.embedding': config.get('name', 'osnet-ain'), 'qwen3.forced_aligner': 'qwen3-forced-aligner',
-            'faster_whisper.words': 'faster-whisper', 'sapiens2.pose': 'sapiens2', 'rtmw.pose': 'rtmw', 'qwen3.asr.words': 'qwen3-asr',
+            'faster_whisper.words': 'faster-whisper', 'sapiens2.pose': 'sapiens2', 'rtmw.pose': 'rtmw', 'ultralytics.pose': 'yolo26-pose', 'image.embedding': 'siglip',
+            'qwen3.asr.words': 'qwen3-asr',
             'hosted.asr.words': 'hosted-asr', 'active_speaker.lightasd': 'lightasd', 'pixit.sources': 'pyannote-pixit',
             'sepformer.sources': 'sepformer', 'faster_whisper.align': 'whisper-align',
             'streaming.asr.words': config.get('backend')}.get(profile) or {
@@ -95,6 +103,9 @@ def capability(profile, config):
     if profile == 'rtmw.pose':
         from .rtmw_pose import check_config as check_rtmw
         check_rtmw(config)
+    if profile == 'ultralytics.pose':
+        from .ultralytics_sports import check_config as check_ultralytics
+        check_ultralytics(config, pose=True)
     if profile == 'active_speaker.lightasd':
         from .active_speaker import check_weights
         check_weights(config.get('sha256'), config.get('allow_noncommercial', False))
@@ -233,7 +244,7 @@ class _Whisper(_Worker):
 
 
 class _RTMW(_Worker):
-    """RTMW or Sapiens2 (top-down over YOLOX). Consecutive frames -> boxes and joints. ``frame.data`` is one image, or
+    """RTMW or Sapiens2 (top-down over YOLOX), or YOLO26-pose (17 points). Consecutive frames -> boxes and joints. ``frame.data`` is one image, or
     ``request["frames"]`` images of one size stacked by rows; ``request["timestamps_ms"]``: their capture times (for the
     detection interval)."""
 
@@ -385,6 +396,13 @@ def load(profile, config):
     if profile == 'rtmw.pose':
         from .rtmw_pose import RTMWModels
         return _RTMW(RTMWModels(**config))
+    if profile == 'ultralytics.pose':
+        from .ultralytics_sports import UltralyticsPoseModels
+        return _RTMW(UltralyticsPoseModels(config.pop('path'), config.pop('sha256'), **config))
+    if profile == 'image.embedding':
+        from .siglip_embedding import SigLIPEmbedder
+        embedder = SigLIPEmbedder.from_local(config.pop('path'), config.pop('sha256'), **config)
+        return _Embedding(lambda frame: embedder.embed(frame.data))
     from .sapiens2_pose import Sapiens2Models
     return _RTMW(Sapiens2Models(**config))
 
@@ -625,6 +643,11 @@ class RemoteRTMW(_Client):
 class RemotePose(RemoteRTMW):
     """Async stand-in for :class:`gamst.providers.sapiens2_pose.Sapiens2Models` (same answer as RTMW, 308 points)."""
     PROFILE, KEYPOINT_SET = 'sapiens2.pose', 'goliath308'
+
+
+class RemoteUltralyticsPose(RemoteRTMW):
+    """Async stand-in for :class:`gamst.providers.ultralytics_sports.UltralyticsPoseModels` (YOLO26-pose, 17 points)."""
+    PROFILE, KEYPOINT_SET = 'ultralytics.pose', 'coco17'
 
 
 class RemoteActiveSpeaker(_Client):

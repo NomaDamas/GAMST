@@ -35,12 +35,14 @@ import subprocess
 from .halo import ACCENT, BG, DIM, GOOD, LINE, MUTED, PANEL, REC, WARN, WHITE, Text
 
 KOREAN = '/System/Library/Fonts/AppleSDGothicNeo.ttc'
+NANUM = ('/usr/share/fonts/truetype/nanum/NanumGothic.ttf', '/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf')  # Linux
 WIDTH, HEIGHT, VIEW_W, VIEW_H, SIDE = 1920, 1080, 1376, 774, 1440
 HOLD_S = .55
 HOLD_MAX_S = 30.
 
 
 EN_PHRASES = [
+    ('시연과 거리', 'distance to demo'), ('체공', 'air'), ('회전', ' turns'),
     ('영상 끝 · 검증이 마지막 말을 정하는 중', 'Video ended · verifying the last words'),
     ('들림 즉시 · 잠정 L1 · 정정은 결정된 순간에', 'Heard at once · L1 provisional · corrections when decided'),
     ('말한 순간 기준 · 최종 결과', 'Shown when said · final result'),
@@ -73,7 +75,11 @@ class KoreanText(Text):
         key = (family, size, weight)
         if key not in self._fonts:
             try:
-                self._fonts[key] = self._font_cls.truetype(KOREAN, size, index=0 if weight == 'regular' else 6)
+                import os
+                if os.path.exists(KOREAN):
+                    self._fonts[key] = self._font_cls.truetype(KOREAN, size, index=0 if weight == 'regular' else 6)
+                else:       # Linux: Nanum Gothic (apt fonts-nanum)
+                    self._fonts[key] = self._font_cls.truetype(NANUM[0 if weight == 'regular' else 1], size)
             except OSError:
                 return super()._font(family, size, weight)
         return self._fonts[key]
@@ -92,6 +98,21 @@ def event_time(event):
         if isinstance(event.get(key), (int, float)):
             return event[key]
     return None
+
+
+def logged_events(log):
+    """Capability -> every event a headless run printed (one JSON observation per line). A long run's Store, and so its
+    report, keeps only the newest ``--max-records``."""
+    found = {}
+    for line in Path(log).read_text(errors='replace').splitlines():
+        if not line.startswith('{"capability"'):
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        found.setdefault(row['capability'], []).extend(row.get('events') or ())
+    return found
 
 
 def load_events(report, wanted):
@@ -278,12 +299,55 @@ def change_line(kind, item):
 CHANGE_COLOR = {'revoked': REC, 'uncertain': UNCERTAIN, 'added': GOOD, 'final': GOOD, 'live': GOOD, 'heard': HEARD}
 
 
+def load_boxes(store, capability, report, fps):
+    """Frame index -> [(x, y, w, h in 0..1, track id, team)] of the tracked objects a run stored (``sports.tracks``,
+    ``sports.teams``): what the players module saw, drawn as it was recorded."""
+    from .storage import Store
+    found, position = {}, 0
+    db = Store.open_read_only(str(store))
+    try:
+        while True:
+            page, _ = db.observation_page_rows(subject='local-user', after=position, limit=2000, capability_id=capability)
+            if not page:
+                return found
+            for _, record in page:
+                frame = round((record['timestamp_ms'] - report['start_ms']) * fps / 1000)
+                boxes = []
+                for item in record['observation']['value'].get('objects') or ():
+                    box = (item.get('location') or {}).get('bbox')
+                    if box:
+                        boxes.append((box['x'], box['y'], box['width'], box['height'], item.get('track_id'),
+                                      item.get('team')))
+                found[frame] = boxes
+            position = page[-1][0]
+    finally:
+        db.close()
+
+
+BOX_COLORS = ((66, 135, 245), (245, 120, 66), (80, 200, 120), (200, 80, 200), (240, 200, 60), (60, 200, 220))
+
+
+def _draw_boxes(frame, boxes, text):
+    import cv2
+    h, w = frame.shape[:2]
+    for x, y, bw, bh, track, team in boxes:
+        key = team if team is not None else track
+        color = BOX_COLORS[hash(str(key)) % len(BOX_COLORS)] if key is not None else (200, 200, 200)
+        p, q = (round(x * w), round(y * h)), (round((x + bw) * w), round((y + bh) * h))
+        cv2.rectangle(frame, p, q, color, max(2, w // 640))
+        if track is not None:
+            cv2.putText(frame, str(track)[-4:], (p[0], max(12, p[1] - 6)), cv2.FONT_HERSHEY_SIMPLEX, max(.5, w / 2400),
+                        color, max(1, w // 960), cv2.LINE_AA)
+
+
 def render(report, video, out, *, title, count, other=None, support=None, count_label='counted', other_label='not counted',
-           note='', slow=1, points=None, start=0., end=None, hold_settled=False, at_spoken=False, lang='ko'):
+           note='', slow=1, points=None, start=0., end=None, hold_settled=False, at_spoken=False, lang='ko', boxes=None):
     import cv2
     import numpy as np
     hud = hud_timeline(report, count, other, at_spoken=at_spoken)
     counted, others = load_events(report, count), load_events(report, other)
+    if start:       # a cut: the count starts at its first frame
+        counted, others = [e for e in counted if e['t'] >= start], [e for e in others if e['t'] >= start]
     if hud is not None:
         counted, others = [], []
     if support:     # another module's word on each counted event (e.g. whether it made a sound)
@@ -297,6 +361,9 @@ def render(report, video, out, *, title, count, other=None, support=None, count_
         raise SystemExit(f'cannot open {video}')
     fps, total = capture.get(cv2.CAP_PROP_FPS), int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
     duration = total / fps
+    if boxes:       # 'run.db' or 'run.db:capability'
+        store, _, capability = str(boxes).partition(':')
+        boxes = load_boxes(store, capability or 'sports.tracks', report, fps)
     end = duration if end is None else min(end, duration)
     ffmpeg = shutil.which('ffmpeg')
     if ffmpeg is None:
@@ -331,6 +398,8 @@ def render(report, video, out, *, title, count, other=None, support=None, count_
         if t < start:
             continue
         h, w = frame.shape[:2]
+        if boxes and not holding:
+            _draw_boxes(frame, boxes.get(index, ()), text)
         trail.append(points[index] if points is not None and index < len(points) else None)
         dots = [dot for dot in trail if dot]
         for a, b in zip(dots, dots[1:]):
@@ -531,6 +600,11 @@ def count_detail(event, state=None, step=None):
         return f"+{event['delay_ms']}ms 뒤 충돌음"
     if 'speaker_score' in event:
         return f"목소리 점수 {event['speaker_score']:.2f}"
+    if isinstance(event.get('turns'), (int, float)):      # sports.spin
+        air = f" · 체공 {event['airtime_ms'] / 1000:.2f}초" if isinstance(event.get('airtime_ms'), (int, float)) else ''
+        return f"{event['turns']:g}회전{air}"
+    if isinstance(event.get('best_distance'), (int, float)):     # exemplar matcher
+        return f"시연과 거리 {event['best_distance']:.3f}"
     return ''
 
 
@@ -547,6 +621,10 @@ def main(argv=None):
     parser.add_argument('--other-label', default='not counted')
     parser.add_argument('--note', default='')
     parser.add_argument('--points')
+    parser.add_argument('--boxes', metavar='STORE[:CAPABILITY]',
+                        help="draw the tracked objects a run stored (default capability sports.tracks), e.g. run.db")
+    parser.add_argument('--log', metavar='RUN_LOG',
+                        help="events from a headless run's log (every one) instead of the report's (the Store's newest)")
     parser.add_argument('--slow', type=int, default=1)
     parser.add_argument('--start', type=float, default=0.)
     parser.add_argument('--end', type=float)
@@ -557,7 +635,12 @@ def main(argv=None):
                         help='after the video, keep its last picture (silent) until every word has settled (at most 30 s)')
     args = vars(parser.parse_args(argv))
     report = json.loads(Path(args.pop('report')).read_text())
+    log = args.pop('log')
+    if log:
+        report['events'] = logged_events(log)
     points = json.loads(Path(args['points']).read_text()) if args['points'] else None
+    if points:      # one point per frame ([x, y]) is a list of one
+        points = [[item] if item and isinstance(item[0], (int, float)) else item for item in points]
     print(json.dumps(render(report, args.pop('video'), args.pop('out'), **dict(args, points=points)), ensure_ascii=False))
 
 

@@ -81,6 +81,7 @@ CONTRACTS = {
     # up to 16 frames of 4 people; ``raw_score``: RTMW's own keypoint score before it is clipped to 0..1 (about
     # 0.4-12 measured), which gates hand joints (rtmw_pose.HAND_MIN_RAW_SCORE); a worker without it still answers
     'rtmw.pose': Contract('joints', 133, ('x', 'y', 'visibility'), 64, 100., optional_columns=('raw_score',)),
+    'ultralytics.pose': Contract('joints', 17, ('x', 'y', 'visibility'), 64, 100.),   # YOLO26-pose, COCO-17
     'mediapipe.face.video': Contract('joints', 9, ('x', 'y'), 4, 100., private_only=False),
     'speaker.embedding': Contract('embedding', max_items=4096),
     'face.embedding': Contract('embedding', max_items=4096),

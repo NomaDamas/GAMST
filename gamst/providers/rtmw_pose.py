@@ -49,7 +49,7 @@ MIN_VISIBILITY = .3     # rtmlib's keypoint threshold (``format_result``, ``draw
 HAND_MIN_RAW_SCORE = 3.
 UPSTREAM_BOX_SCALE = 1.25   # an upstream box's crop, every frame: grown as track_box grows the box around keypoints
 RAW_LIMIT = 100.        # the private payload's bound (``private_payload.CONTRACTS``); raw scores measured are below 12
-DEVICES = ('cpu', 'coreml', 'cuda')
+DEVICES = ('cpu', 'coreml', 'cuda', 'auto')    # auto: CUDA, else CoreML, else CPU (what onnxruntime offers here)
 COMPUTE_UNITS = ('ALL', 'CPUAndGPU', 'CPUOnly', 'CPUAndNeuralEngine')
 # One call of the worker: at most MAX_FRAMES consecutive frames and MAX_POSES people in each (the private payload
 # carries their joints together); the pose model runs on at most MAX_CROPS crops per session call.
@@ -192,6 +192,13 @@ class RTMWModels:
         import onnxruntime as ort
         from rtmlib import RTMPose, YOLOX
         from ..resources import session_options
+        if device == 'auto':        # gamst.accel's rule for an ONNX model: the fastest provider this runtime has
+            if getattr(ort, 'preload_dlls', None) is not None:
+                ort.preload_dlls()      # pip-installed CUDA libraries are found only when asked (cuda_session)
+            available = ort.get_available_providers()
+            device = 'cuda' if 'CUDAExecutionProvider' in available else \
+                'coreml' if 'CoreMLExecutionProvider' in available else 'cpu'
+        self.device = device
         self._fixed, self.detector_only = {}, bool(detector_only)
         self.detector = YOLOX(str(det_path), model_input_size=(640, 640), backend='onnxruntime', device='cpu')
         if det_score is not None:

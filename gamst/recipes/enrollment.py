@@ -209,7 +209,8 @@ async def enroll_person(recipe, args, *, build_pipeline, context, every_ms=200):
     if getattr(args, 'voice_file', None):
         voice = json.loads(Path(args.voice_file).read_text())
     images = list(getattr(args, 'image', None) or ())
-    upstream = [entry for entry in recipe['modules'] if entry['use'] in ('mediapipe-pose', 'rtmw-pose', 'sapiens2-pose')][:1]
+    upstream = [entry for entry in recipe['modules'] if entry['use'] in ('mediapipe-pose', 'rtmw-pose', 'yolo26-pose',
+                                                                       'sapiens2-pose')][:1]
     if not upstream:
         raise SystemExit(f"{recipe['name']} has no pose module to find the person with")
     face, body = await face_embedder(item, context), await body_embedder(item, context)
