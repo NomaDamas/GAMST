@@ -40,11 +40,14 @@ def _points(pose, mapping, min_visibility):
 
 class BodySpin:
     def __init__(self, *, mapping=None, min_visibility=.3, min_width=.15, lift=.25, ground_ms=1500, min_air_ms=120,
-                 aspect=1., capability_id='sports.spin'):
+                 aspect=1., trace=None, capability_id='sports.spin'):
         self.mapping = None if mapping is None else MAPPINGS[mapping] if isinstance(mapping, str) else dict(mapping)
         self.min_visibility, self.min_width, self.lift = float(min_visibility), float(min_width), float(lift)
         self.ground_ms, self.min_air_ms = int(ground_ms), int(min_air_ms)
         self.aspect = float(aspect)     # image width / height when the poses do not say
+        # diagnostics for a local benchmark only: the joints this module read, one JSON line per frame, to replay
+        # changes of this module without the pose model (scripts/sports_spin_replay.py); never in the Store
+        self._trace = open(trace, 'a') if trace else None
         self._lock = threading.RLock()
         self.spec = CapabilitySpec(
             capability_id, capability_id, 'video', 'gamst.sports_spin', f'1.{min_width}-{lift}',
@@ -70,16 +73,26 @@ class BodySpin:
             pose = max((pose for pose in poses if isinstance(pose, dict)), default=None,
                        key=lambda pose: ((pose.get('bbox') or {}).get('width', 0) * (pose.get('bbox') or {}).get('height', 0)))
             points = {} if pose is None else _points(pose, self.mapping, self.min_visibility)
+            aspect = (float(pose.get('image_width') or 1) / float(pose.get('image_height') or 1)) \
+                if pose is not None and pose.get('image_width') and pose.get('image_height') else self.aspect
+            if self._trace is not None:
+                import json
+                self._trace.write(json.dumps(dict(ms=frame.timestamp_ms, aspect=round(aspect, 5), points={
+                    name: [round(v, 5) for v in point] for name, point in points.items()})) + '\n')
+                self._trace.flush()
+            return self.step(frame.timestamp_ms, points, aspect)
+
+    def step(self, at, points, aspect):
+        """One frame's joints (name -> (x, y), 0..1) and image aspect: the record, or None when the torso is not seen."""
+        with self._lock:
             need = ('left_shoulder', 'right_shoulder', 'left_hip', 'right_hip')
             if not all(name in points for name in need):
                 return None
-            at, events = frame.timestamp_ms, []
+            events = []
             shoulders_y = (points['left_shoulder'][1] + points['right_shoulder'][1]) / 2
             hips_y = (points['left_hip'][1] + points['right_hip'][1]) / 2
             # in pixels: x is normalised by the image width and y by its height (a landscape frame would otherwise
             # shrink the width against the torso by height / width)
-            aspect = (float(pose.get('image_width') or 1) / float(pose.get('image_height') or 1)) \
-                if pose.get('image_width') and pose.get('image_height') else self.aspect
             torso = max(1e-6, abs(hips_y - shoulders_y))
             width = aspect * ((points['right_shoulder'][0] - points['left_shoulder'][0]) +
                               (points['right_hip'][0] - points['left_hip'][0])) / (2 * torso)
