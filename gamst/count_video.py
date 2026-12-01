@@ -637,6 +637,8 @@ def main(argv=None):
     if log:
         report['events'] = logged_events(log)
     points = json.loads(Path(args['points']).read_text()) if args['points'] else None
+    if points:      # one point per frame ([x, y]) is a list of one
+        points = [[item] if item and isinstance(item[0], (int, float)) else item for item in points]
     print(json.dumps(render(report, args.pop('video'), args.pop('out'), **dict(args, points=points)), ensure_ascii=False))
 
 
