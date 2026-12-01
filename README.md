@@ -8,7 +8,7 @@ Turn high-frequency vision, sound, physical, environmental, and spatial streams 
 
 **🐍 Python SDK · 🔌 MCP · 🏠 Local-first · ⚡ Event-driven · 🧩 Pluggable models**
 
-[Rotation](#rotation) · [Person action](#person-action) · [Quick start](#-quick-start) · [Python SDK](#-python-sdk) · [MCP](#-mcp-for-ai-agents) · [Companion](#-context-aware-companion) · [Documentation](#-documentation)
+[Architecture](#architecture) · [Measured](#measured) · [Direction](#direction) · [Rotation](#rotation) · [Person action](#person-action) · [Quick start](#-quick-start) · [Python SDK](#-python-sdk) · [MCP](#-mcp-for-ai-agents) · [Companion](#companion) · [Documentation](#-documentation)
 
 ⭐ If GAMST is useful to you, a [GitHub star](https://github.com/NomaDamas/Gamst) helps the project a lot.
 
@@ -22,6 +22,11 @@ GAMST gives agents a shared layer for observing a changing world, tracking physi
 
 ## 🗂️ Contents
 
+- [🧠 What GAMST is](#what-gamst-is)
+- [🏗️ Architecture](#architecture)
+- [📏 Measured today](#measured)
+- [🧭 Direction](#direction)
+- [🗺️ Docs map](#docs-map)
 - [🌱 Context layer](#overview)
 - [✨ Capabilities](#capabilities)
 - [🔄 Object rotation](#rotation)
@@ -37,12 +42,102 @@ GAMST gives agents a shared layer for observing a changing world, tracking physi
 - [🗄️ Retention](#retention)
 - [🧩 Optional providers](#providers)
 - [🔬 Research & roadmap](#research)
-- [🧭 Product direction](docs/product-direction.md)
 - [📊 Benchmarking](#benchmarking)
 - [🔒 Privacy](#privacy)
 - [🧪 Validation](#validation)
 - [📚 Documentation](#documentation)
 - [📄 License](#license)
+
+<a id="what-gamst-is"></a>
+## 🧠 What GAMST is
+
+**Reflexes for AI.** GAMST runs light, high-frequency perception (pose, person identity, speech, on-screen text) on
+every frame and every sound, and turns it into **timestamped context with evidence** that an LLM or VLM reads over MCP.
+The model never polls frames: it asks "how many times did this person punch, and when?" and gets counts, start and
+end times and the evidence behind each one.
+
+- **As a plugin for Claude Code or Codex:** add the MCP server (`claude mcp add gamst -- gamst-mcp`, or for Codex
+  `[mcp_servers.gamst]` with `command = "gamst-mcp"` in `~/.codex/config.toml`); the task skills in [`skills/`](skills)
+  (person action, person terms, hardsub, rotation, coin flip, scene) tell the agent how to use it.
+- **Wired to any LLM or VLM:** the same tools over MCP ([MCP for AI agents](#mcp)), the [Python SDK](#python-sdk) or
+  the [WebSocket](#integrations).
+- **Concepts, one page each:** [docs/concepts.md](docs/concepts.md).
+
+<a id="architecture"></a>
+## 🏗️ Architecture
+
+```mermaid
+flowchart LR
+    In["Inputs<br/>camera · video file · microphone · sensors"] --> Up["Upstream person-track lane<br/>detector · tracker · identity<br/>(face LVFace + body PersonViT, photo few-shot)"]
+    In --> Speech["Speech lane<br/>streaming ASR · speaker (voice few-shot)"]
+    In --> OCR["OCR lane<br/>hardsub: burned-in subtitles"]
+    Up --> Pose["Pose lane (RTMW-l)<br/>movement rules · example clips"]
+    Pose --> Time
+    Speech --> Time
+    OCR --> Time
+    subgraph Timing["Realtime L1 + L2 catch-up, or post (every frame)"]
+        Time["Aligned timeline<br/>events with start, end, who, evidence"]
+    end
+    Time --> MCP["MCP<br/>compose_recipe · get_pipeline · explain_state<br/>count_events · get_timeline"]
+    MCP --> LLM["LLM / VLM<br/>Claude Code · Codex · any client"]
+```
+
+- **Inputs** enter on their own clock; every record carries its capture time.
+- **Who:** an upstream person-track lane decides once who each person is (a name and photos are both required) and
+  every pose lane inherits it. **What:** a movement is a rule written from text, example clips, or both. **Words:**
+  a word counts only when the person's voice (few-shot) said it.
+- **Timing:** realtime answers at once (L1); when it falls behind, L2 re-reads the skipped frames from the file and
+  corrects. Post reads every frame of a finished file.
+- **Recipes** say what to count. **`choices`** decide how it runs here: host device (CoreML on Apple silicon, CUDA on
+  NVIDIA, else CPU), identity layout by timing (post: per lane, realtime: upstream), CPU share. **Rule refinements**
+  ("rule skills") add criteria found by measuring, each with a default and a switch (`--set refine.<id>=off`).
+- Detail: [docs/concepts.md](docs/concepts.md), [docs/compose-recipe.md](docs/compose-recipe.md),
+  [docs/rule-refinements.md](docs/rule-refinements.md).
+
+<a id="measured"></a>
+## 📏 What works today, measured
+
+| What | Measured | Source |
+|---|---|---|
+| Desk slam (fast movement), live | 16/16 in 13 of 13 live and realtime runs (60 and 30 fps), 0 frames skipped or lost | [wrap-up 2026-11-26](docs/wrapup-2026-11-26-person-words-and-movements.md) |
+| A given person's action, post: 관제탑 / 맨까송 punches | F1 0.871 / 0.710 against the owner's labels (in-sample) | [wrap-up 2026-12-01](docs/wrapup-2026-12-01-identity-realtime-final.md) |
+| One person's words, four labelled clips | 30 of 33 right | [wrap-up 2026-11-26](docs/wrapup-2026-11-26-person-words-and-movements.md) |
+| GAMST vs Gemini Live vs Claude Code, fast actions (desk slam) | 1.00 vs 0.06 vs 0.00 | [comparison](docs/measurements/gamst-vs-gemini-live-vs-claude-2026-11-28.md) |
+| Cost of one hour of video | GAMST $0 API on a Mac vs Gemini Live $7.38, Claude Code $19.00 | same |
+| Identity models on CoreML | face and body wait 23-41 -> 8-10 ms per frame (about 3-4x), same embeddings | [identity-coreml](docs/measurements/identity-coreml-2026-11-30.md) |
+| Burned-in subtitles (hardsub), lyrics | recall 1.00, precision 0.92, $0 (Claude-made reference, in-sample) | [hardsub](docs/hardsub.md) |
+
+**Honest limits.** Realtime keeps up on a MacBook only with one person on screen (two people need 50.7 ms per frame
+against a 33.3 ms budget); crowded scenes need a GPU, and even on an NVIDIA L4 the Python host is the bottleneck.
+Slow movements are counted about as well by Claude Code watching the whole clip (관제탑 0.878 vs 0.860). Punches are
+not yet told from other fast arm moves; hardsub misses captions under 0.3 s. Everything is in the
+[final wrap-up](docs/wrapup-2026-12-02-final.md).
+
+<a id="direction"></a>
+## 🧭 Direction
+
+Owner, 2026-12-02: light models plus physics and mathematics build the context; the LLM reads it through MCP; no VLM;
+accuracy first. Ranked options (value, effort and evidence for each in the
+[final wrap-up](docs/wrapup-2026-12-02-final.md#6-다음-방향-결정용-추천-순)):
+
+1. **MCP and context product for agents**: one agent example (Claude Code) around `compose_recipe` and `count_events`.
+2. **Negative examples for action rules**: the largest accuracy loss left (non-punch arm moves).
+3. **Realtime on GPU for several people**: remove the Python host bottleneck.
+4. **Close the promo feedback loop**: view metrics of the 44 published shorts.
+5. **Hardsub -> AutoRAG as a first external user**: smallest step to a real consumer.
+
+<a id="docs-map"></a>
+## 🗺️ Docs map
+
+| Read | For |
+|---|---|
+| [Concepts](docs/concepts.md) | Every concept in one paragraph, with its docs and code |
+| [Final wrap-up 2026-12-02](docs/wrapup-2026-12-02-final.md) | Everything so far: features, measurements, limits, directions, issue triage |
+| [Compose a recipe](docs/compose-recipe.md) · [Rule refinements](docs/rule-refinements.md) | Recipes, `choices` and rule skills |
+| [Person identity](docs/person-identity.md) · [HUD](docs/hud-demo.md) | Who, and the live view |
+| [Hardsub](docs/hardsub.md) | Burned-in subtitles to SRT / WebVTT / AutoRAG JSONL |
+| [Measurements](docs/measurements) | Every measured run, one file each |
+| [Decision log](docs/decision-log-2026-11-26.md) · [Lessons](docs/lessons-2026-11-26.md) | The owner's numbered decisions and what was learned |
 
 <a id="overview"></a>
 ## 🌱 A context layer for an ecosystem of tools
@@ -792,7 +887,7 @@ in#125. Synthetic pipeline tests do not establish model inference or FPS.
 
 [Optional call recommendations](docs/call-policy.md): evidence-bound periodic, change, novelty and task-conflict rules. Context delivery stays independent; recommendations do not execute models or authorize spending.
 
-[Optional call budget ledger](docs/call-budget.md): bounded atomic reservations, explicit unknown liabilities and verified-charge settlement. Controller/API integration remains separate.
+[Optional call budget ledger](docs/archive/benchmarks-and-evaluation.md): bounded atomic reservations, explicit unknown liabilities and verified-charge settlement. Controller/API integration remains separate.
 
 [Explicit call controller](docs/call-controller.md): source-owned history, bounded evidence-preserving requests and separate result/billing acknowledgements. Applications explicitly perform admitted calls; Gamst/MCP lifecycle integration remains required.
 
@@ -800,11 +895,11 @@ in#125. Synthetic pipeline tests do not establish model inference or FPS.
 
 [Call admission diagnostics](docs/call-admission.md): desired/reserved/dispatched routes, bounded denial outcomes, provider provenance and unresolved semantic coverage.
 
-[Controller lifecycle replay](docs/controller-replay.md): isolated synthetic policy/accounting traces and frozen paired-collector integration; not model-quality or cost evidence.
+[Controller lifecycle replay](docs/archive/benchmarks-and-evaluation.md): isolated synthetic policy/accounting traces and frozen paired-collector integration; not model-quality or cost evidence.
 
-[Itemized cost evaluation](docs/itemized-costs.md): frozen multi-provider rates, cache/media/local charges and trace-bound quantities for full-pipeline cost comparisons.
+[Itemized cost evaluation](docs/archive/benchmarks-and-evaluation.md): frozen multi-provider rates, cache/media/local charges and trace-bound quantities for full-pipeline cost comparisons.
 
-[Evaluation attempt recorder](docs/call-attempts.md): explicit async call/error/cancellation records, late receipts and frozen itemized-cost reduction.
+[Evaluation attempt recorder](docs/archive/benchmarks-and-evaluation.md): explicit async call/error/cancellation records, late receipts and frozen itemized-cost reduction.
 
 [On-demand small VLM](docs/smolvlm-calls.md): admitted single-frame requests invoke the owned local SmolVLM worker and publish capture-bound context to Gamst/MCP.
 
@@ -814,7 +909,7 @@ in#125. Synthetic pipeline tests do not establish model inference or FPS.
 ## 🔬 Research basis & roadmap
 
 The product boundary, Halo direction, customer fit, competitive position and
-code roadmap are recorded in [Product direction](docs/product-direction.md).
+code roadmap are recorded in the [direction section of the final wrap-up](docs/wrapup-2026-12-02-final.md#6-다음-방향-결정용-추천-순).
 
 Defaults stay lightweight and local; higher-accuracy models are opt-in extras with pinned revisions and licenses. The full per-modality comparison, evidence links and Jev-style decision-model notes are in **[research basis and roadmap](docs/research-roadmap.md)**.
 
@@ -877,7 +972,7 @@ python -m gamst demo
 python -m benchmarks.runtime --samples 200
 ```
 
-The streaming refactor is covered by **150 Python tests** plus dashboard/category-chart JavaScript checks. Earlier release QA also verified wheel installation, real local perception models and MCP communication. The Hugging Face voice adapter was exercised with real SUPERB weights and public audio fixtures; Ollama contracts use fixtures. Model accuracy is not established. See [measured refactor QA](docs/qa-streaming.md), [streaming validation scope](docs/streaming-and-plugins.md#validation-scope) and [v0.2 QA](docs/qa-v0.2.0.md). The [synthetic benchmark](docs/runtime-benchmark.md) reports actual core measurements, not camera/model performance. FPS targets, model accuracy, and an eight-hour soak are not yet validated.
+The streaming refactor is covered by **150 Python tests** plus dashboard/category-chart JavaScript checks. Earlier release QA also verified wheel installation, real local perception models and MCP communication. The Hugging Face voice adapter was exercised with real SUPERB weights and public audio fixtures; Ollama contracts use fixtures. Model accuracy is not established. See [measured refactor QA](docs/qa-streaming.md), [streaming validation scope](docs/streaming-and-plugins.md#validation-scope) and [v0.2 QA](docs/qa-v0.2.0.md). The [synthetic benchmark](docs/archive/benchmarks-and-evaluation.md) reports actual core measurements, not camera/model performance. FPS targets, model accuracy, and an eight-hour soak are not yet validated.
 
 <a id="documentation"></a>
 ## 📚 Documentation
@@ -886,7 +981,7 @@ The streaming refactor is covered by **150 Python tests** plus dashboard/categor
 | --- | --- |
 | [Concepts](docs/concepts.md) | One index of every GAMST concept (Korean summary first), with links to its docs and code |
 | [Output contract](docs/contract.md) | Layers, evidence, scores, timestamps |
-| [Product direction](docs/product-direction.md) | Product boundary, Halo, customers, competitive edge and code roadmap |
+| [Final wrap-up and direction](docs/wrapup-2026-12-02-final.md) | Everything so far, measured numbers, limits, ranked directions, issue triage |
 | [Positioning](docs/positioning.md) | Why GAMST exists, realtime/omni comparison and measurable Halo |
 | [Multimodal decisions](docs/multimodal-decision.md) | Rules and Jev-style decision provider contract |
 | [Predictions & feedback](docs/predictions.md) | Target registration, outcomes, held-out calibration |
@@ -894,8 +989,7 @@ The streaming refactor is covered by **150 Python tests** plus dashboard/categor
 | [Companion](docs/companion.md) | Context-aware conversations |
 | [Tracking](docs/tracking.md) | Stream-local association and ambiguity |
 | [Media bridges](docs/integrations.md) | External streams, clocks, PCM conversion |
-| [Evaluation](docs/evaluation.md) | Hardware checks and evaluation gates |
-| [Product direction](docs/product-direction.md) | Product boundary, competitive edge, Halo, customers and code roadmap |
+| [Evaluation (archived)](docs/archive/benchmarks-and-evaluation.md) | Benchmark, billing and evaluation-ledger code, documented before removal |
 | [Completion audit](docs/completion-audit.md) | Implemented, missing, and unverified requirements |
 | [GitHub publishing](docs/github-push.md) | Publish the delivery bundle from a connected host |
 
