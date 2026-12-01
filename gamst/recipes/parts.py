@@ -293,6 +293,29 @@ async def _plugin(options, context):
     return dict(module=module, spec=getattr(module, 'spec', None), every_ms=options.get('every_ms'))
 
 
+async def _hardsub(options, context):
+    """Burned-in subtitles (docs/hardsub.md): the worker finds the bands (from the whole file before the run, or as a
+    live input arrives), gates on change and reads only what changed; one record per frame where lines ended."""
+    from ..process_provider import ProcessProvider
+    from ..providers.hardsub import DEFAULTS, WORKER_PROFILE, HardsubModule, worker_config
+    if isinstance(options.get('config'), dict):
+        entry = dict(config=options['config'], python=options.get('python'))
+    else:
+        entry = context['installed'](options)
+    python = context.get('worker_python') or entry.get('python') or sys.executable
+    source = (context.get('inputs') or {}).get(options['consumes'][0])
+    try:
+        config = worker_config(options, entry['config'], source)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    samples = int((config.get('settings') or {}).get('discover_max', DEFAULTS['discover_max']))
+    worker = await ProcessProvider.open(python, WORKER_PROFILE, config, startup_timeout=120 + 2 * samples,
+                                        inference_timeout=60)
+    module = HardsubModule(worker)
+    fps = float((config.get('settings') or {}).get('fps', DEFAULTS['fps']))
+    return dict(module=module, spec=module.spec, every_ms=max(1, int(round(1000 / fps))))
+
+
 VIDEO = dict(role='input.video', candidate='opencv')
 ROTATION = dict(role='vision.rotation', candidate='gamst.rotation')
 
@@ -375,6 +398,7 @@ PARTS = {
     'repetition': Part('module', build=_repetition, sampling=movement_sampling),
     'exemplar': Part('module', build=_exemplar, sampling=movement_sampling),
     'terms': Part('module', build=_terms),
+    'hardsub': Part('module', role='vision.hardsub', candidate='ppocr.v5_korean_mobile', build=_hardsub),
     # views
     'count': Part('view'),
     'rotation-view': Part('view'),

@@ -573,6 +573,11 @@ def _role_config(selection, weight_paths, source_dir):
         config.update(checkpoint_path=checkpoint["path"], checkpoint_sha256=checkpoint["sha256"],
                       encoder_path=encoder["path"], encoder_sha256=encoder["sha256"],
                       runtime_root=str(Path(checkpoint["path"]).parent))
+    elif model.startswith("ppocr."):
+        detector = next(item for item in weight_paths if "_det_" in item["name"])
+        recogniser = next(item for item in weight_paths if "_rec_" in item["name"])
+        config.update(det_path=detector["path"], det_sha256=detector["sha256"], rec_path=recogniser["path"],
+                      rec_sha256=recogniser["sha256"])
     elif model.startswith("mediapipe.") or model in ("silero.vad", "yamnet", "depth_anything_v2.small"):
         config.update(path=first["path"], sha256=first["sha256"])
     elif (selection.get("config") or {}).get("backend") in ("sherpa-zipformer", "voxtral-mlx"):

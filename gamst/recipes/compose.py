@@ -20,7 +20,10 @@ Request::
             (text + rule: zero-shot; examples: few-shot; text + rule + examples: the rule is the skeleton, the clips set
              its numbers and are compared too, decision 58; CLIP = {"file", "start_s", "end_s"} or "FILE@START-END")
             "words": ["W", ...] | FILE,
-            "rhythm": {"input", "channel", "band"}},
+            "rhythm": {"input", "channel", "band"},
+            "subtitles": true | {"region": "auto" | "bottom" | "x0,y0,x1,y1[;...]", "fps": 10}},
+            (subtitles: burned-in subtitles of the video as timestamped lines, the lane of the built-in recipe
+             hardsub; the SRT, WebVTT and JSONL files are written beside the recipe, docs/hardsub.md)
    "mode": "count" | "search", "timing": "realtime" | "post",
    "pose": CANDIDATE, "asr": CANDIDATE, "with": [...], "without": [...], "set": ["MODULE.KEY=VALUE"],
    "resources": {"cpu_share": 0.5, "nice": 5, "l2_nice": 15},      optional: how much of this machine GAMST may take
@@ -53,7 +56,8 @@ import sys
 KEYS = ('name', 'recipe', 'inputs', 'who', 'what', 'mode', 'timing', 'pose', 'asr', 'with', 'without', 'set', 'resources',
         'consent', 'start', 'wait')
 INPUT_KEYS = ('camera', 'video', 'microphone', 'audio', 'sensors')
-WHAT_KEYS = ('movement', 'words', 'rhythm')
+WHAT_KEYS = ('movement', 'words', 'rhythm', 'subtitles')
+SUBTITLE_KEYS = ('region', 'fps')
 VIDEO_FILES = ('.mp4', '.mov', '.m4v', '.mkv', '.webm', '.avi')
 SOUND_FILES = ('.wav',)
 SENSOR_FILES = ('.csv', '.jsonl', '.ndjson')
@@ -70,6 +74,9 @@ CAPABILITIES = {
                  'a movement counted for every tracked person, each event with start, end and who'),
     'words': ('person-term-count', None, ('voice', 'person', 'terms'),
               'words counted as they are said, with the word lanes of person-term-count unchanged (decision 48)'),
+    'subtitles': ('hardsub', ('hardsub',), (),
+                  'burned-in subtitles as lines with a start, an end, the text, its confidence and its band; OCR runs '
+                  'only when a band changes (docs/hardsub.md)'),
     'semantic': ('person-action-count', ('semantic',), (),
                  'a VLM interpretation of segments as a causal state chain; OFF (decision 47)'),
 }
@@ -430,6 +437,30 @@ def _rhythm(what, inputs, missing):
     return rhythm
 
 
+def _subtitles(what, inputs, missing):
+    """``what.subtitles``: true, or ``{region, fps}``; None when not asked."""
+    value = what.get('subtitles')
+    if value is None or value is False:
+        return None
+    if value is True:
+        value = {}
+    if not isinstance(value, dict) or set(value) - set(SUBTITLE_KEYS):
+        missing.append('what.subtitles: true, or {"region": "auto" | "bottom" | "top" | "x0,y0,x1,y1", "fps": 10}.')
+        return None
+    from ..providers.hardsub import check_settings, parse_region
+    try:
+        parse_region(value.get('region'))
+        if 'fps' in value:
+            check_settings(dict(fps=value['fps']))
+    except ValueError as error:
+        missing.append(f'what.subtitles: {error}.')
+        return None
+    if not inputs['pictures']:
+        missing.append('inputs: subtitles are read from pictures: add inputs.video (a file) or inputs.camera (an index).')
+        return None
+    return dict(dict(region='auto'), **value)       # never empty: true asks for subtitles with the defaults
+
+
 def _merge_reference(references, reference):
     same = next((item for item in references if item['name'] == reference['name']), None)
     if same is None:
@@ -445,13 +476,13 @@ def _listed(value):
     return [] if value is None else [value] if isinstance(value, str) else list(value)
 
 
-def _composed(request, inputs, timing, who, movement, words, rhythm):
+def _composed(request, inputs, timing, who, movement, words, rhythm, subtitles=None):
     """(raw recipe, reasons, exclude)"""
     from . import read_recipe
     lanes = [name for name, wanted in (('movement', movement), ('presence', who and not movement and not words),
-                                        ('words', words)) if wanted]
-    if inputs['pictures'] and lanes != ['words']:
-        lanes.append('semantic')        # in every composed recipe with pictures, OFF
+                                        ('words', words), ('subtitles', subtitles)) if wanted]
+    if inputs['pictures'] and lanes not in (['words'], ['subtitles'], ['words', 'subtitles']):
+        lanes.append('semantic')        # in every composed recipe with pictures (people in it), OFF
     reasons, modules, references, records, limits, names = [], [], [], [], [], set()
     for lane in lanes:
         source, wanted, kinds, answers = CAPABILITIES[lane]
@@ -473,6 +504,10 @@ def _composed(request, inputs, timing, who, movement, words, rhythm):
         if lane != 'semantic':      # said once, with its state, below
             reasons.append(dict(capability=lane, lanes=[item['name'] for item in _items(raw, wanted)], recipe=source,
                                 why=answers))
+    if subtitles:       # where and how often the subtitle step looks (the request's settings)
+        for item in modules:
+            if item['use'] == 'hardsub':
+                item.update({key: subtitles[key] for key in SUBTITLE_KEYS if key in subtitles})
     if 'presence' in lanes:      # only who: the binding is the answer, it is not optional here
         for item in modules:
             if item['name'] == 'person_binding':
@@ -499,7 +534,7 @@ def _composed(request, inputs, timing, who, movement, words, rhythm):
     exclude = []
     if words and not who:
         exclude.append('voice')     # words said by anyone: the voice parts of person-term-count stay out
-    raw = dict(name=_name(request), summary=_summary(who, movement, words, rhythm),
+    raw = dict(name=_name(request), summary=_summary(who, movement, words, rhythm, subtitles),
                hardware=dict(min_fps=None, camera='as the lanes it takes: ' + ', '.join(
                    sorted({reason.get('recipe') for reason in reasons if reason.get('recipe')})) or 'none',
                    compute='as the lanes it takes'),
@@ -513,7 +548,7 @@ def _name(request):
     return request.get('name') or f"composed-{_digest({key: value for key, value in request.items() if key not in ('start', 'wait')})}"
 
 
-def _summary(who, movement, words, rhythm):
+def _summary(who, movement, words, rhythm, subtitles=None):
     parts = []
     if movement:
         parts.append(f"count the movement {movement['label']!r} for every tracked person" +
@@ -525,6 +560,8 @@ def _summary(who, movement, words, rhythm):
                      (f" said by {who['name']}" if who else ' said by anyone'))
     if rhythm:
         parts.append(f"the {rhythm['band']} rate of {rhythm['input']}.{rhythm['channel']}")
+    if subtitles:
+        parts.append('the burned-in subtitles as timestamped lines')
     return 'Composed: ' + '; '.join(parts) + '.'
 
 
@@ -647,11 +684,12 @@ def _plan(request, folders):
         what = {}
     base = request.get('recipe')
     movement, words, rhythm = _movement(what, files, missing), _words(what, files, missing), _rhythm(what, inputs, missing)
+    subtitles = _subtitles(what, inputs, missing)
     who = _who(request, inputs, files, missing, words=bool(words))
-    if not base and not (movement or words or rhythm or who) and not missing:
+    if not base and not (movement or words or rhythm or who or subtitles) and not missing:
         missing.append('what: say what to look for: what.movement (a rule with its text, or an enrolled movement file), '
-                       'what.words (words to count), what.rhythm (a sensor channel), or who alone (when that person is '
-                       'on screen).')
+                       'what.words (words to count), what.rhythm (a sensor channel), what.subtitles (burned-in '
+                       'subtitles as lines), or who alone (when that person is on screen).')
     if (movement or (who and not words and not base)) and not inputs['pictures'] and not missing:
         missing.append('inputs: a movement and a person are seen on pictures: add inputs.camera (an index) or '
                        'inputs.video (a file).')
@@ -693,7 +731,8 @@ def _plan(request, folders):
                                      for item in raw['modules'] if item.get('optional') == 'on'):
             exclude.append('voice')
     else:
-        raw, composed_reasons, composed_exclude = _composed(request, inputs, timing, who, movement, words, rhythm)
+        raw, composed_reasons, composed_exclude = _composed(request, inputs, timing, who, movement, words, rhythm,
+                                                            subtitles)
         reasons += composed_reasons
         exclude += [name for name in composed_exclude if name not in include]
     # what is given for each kind of reference
@@ -751,6 +790,7 @@ def _plan(request, folders):
         before.append('with: the verification and hosted diarization parts send sound to paid services (a cost notice); '
                       'run with --allow-remote-diarization once the cost is accepted.')
     return [], dict(inputs=inputs, timing=timing, mode=mode, movement=movement, words=words, rhythm=rhythm, who=who,
+                    subtitles=subtitles,
                     base=base, raw=raw, chosen=chosen, include=include, exclude=exclude, reasons=reasons, hosted=hosted,
                     before=before, resolved=resolved, refined=refined)
 
@@ -901,6 +941,12 @@ def compose(request, *, folders=None, out=None, out_dir=None, actor='user', prof
         run += ['--pose', request['pose']]
     if words and plan['hosted'] and (request.get('consent') or {}).get('remote_asr') is True:
         run.append('--allow-remote-asr')
+    if plan.get('subtitles') and any(item['use'] == 'hardsub' for item in chosen['modules']):
+        lines_path = recipe_path.with_suffix('')       # NAME.srt, NAME.vtt, NAME.jsonl beside the recipe
+        run += ['--out', str(lines_path)]
+        reasons.append(dict(capability='subtitles', chose=str(lines_path) + '.{srt,vtt,jsonl}', why=(
+            'the lines are records (count_events event subtitle.line, get_timeline) and, after the run, SRT, WebVTT and '
+            'JSONL files (one AutoRAG corpus row per line)')))
     run.append('--headless')
     left_out = [item['name'] for item in raw['modules'] if item['name'] not in {other['name'] for other in chosen['modules']}]
     recipe = dict(raw, composed=dict(request={key: value for key, value in request.items() if key not in (
