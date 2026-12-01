@@ -16,7 +16,8 @@ longer "flight" is perspective, not a jump, and is dropped; a side that does not
 ``max_rev_s`` (turns per second, the recipe's sampling bound) is pose jitter (left and right swapped for a frame or
 two), not a turn.
 
-This is **experimental**: it was checked on synthetic joints only, never on a skater (docs/sports.md). It reads the
+This is **experimental**: measured once on FS-Jump3D (docs/measurements/sports-2026-11-28.md, M5: one camera right
+within half a turn on 87 % of jumps, another on 2 %), before the physics bounds above. It reads the
 joints input of a pose module (the derived input ``pose_joints`` or ``target_joints``) by the pose's own keypoint set (RTMW, YOLO26-pose,
 Sapiens2, MediaPipe), or by ``mapping`` (``"coco"``, ``"mediapipe"``) when given. Sampling: a turn shows two
 sign changes, so ``gamst recipe check`` requires ``fps >= 4 x max_rev_s`` (rotation sampling with symmetry 2).
