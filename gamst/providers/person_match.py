@@ -7,8 +7,8 @@ For every visible person it scores
 - the **face** (LVFace, MIT code and weights): a 112x112 crop aligned to the ArcFace 5-point template
   with the eye, nose and mouth-corner keypoints the pose model already gives, then cosine against the
   enrolled face centroid;
-- the **body** (SOLIDER Swin-B re-ID, Apache-2.0): a 384x128 crop of the pose box, cosine against the
-  enrolled body centroid and the body embeddings collected this session while the face confirmed the
+- the **body** (whole-body appearance, person re-ID: PersonViT ViT-B, or OSNet-AIN, :class:`ReIDEmbedder`): a crop of the pose box,
+  cosine against the enrolled body centroid and the body embeddings collected this session while the face confirmed the
   person (clothing changes between sessions, so body re-ID is short-horizon glue between face
   confirmations, never the primary identity).
 
@@ -38,6 +38,7 @@ from __future__ import annotations
 from collections import deque
 import hashlib
 import math
+from pathlib import Path
 
 from .speaker_verify import centroid, cosine, embed, l2_normalize
 
@@ -66,6 +67,45 @@ def box_iou(a, b):
     inter = max(0., width) * max(0., height)
     union = a['width'] * a['height'] + b['width'] * b['height'] - inter
     return inter / union if union > 0 else 0.
+
+
+DUPLICATE_IOU = .5        # two poses of one frame are one person seen twice when their boxes overlap this much ...
+DUPLICATE_JOINTS = .05    # ... and their joints agree: median distance of the joints both see, over the box height
+DUPLICATE_MIN_JOINTS = 5  # joints both must see for the joint test (fewer: never a duplicate)
+
+
+def same_body(a, b, *, iou=DUPLICATE_IOU, joints=DUPLICATE_JOINTS, min_joints=DUPLICATE_MIN_JOINTS, min_visibility=.5):
+    """Whether two poses of one frame are the same person detected twice (a tracker that keeps a second box on one
+    body): boxes overlap at least ``iou`` and the joints both poses see lie within ``joints`` x the box height of each
+    other (median). Two people standing close overlap in box but not in joints (their heads and shoulders differ)."""
+    if not isinstance(a, dict) or not isinstance(b, dict) or box_iou(a.get('bbox'), b.get('bbox')) < iou:
+        return False
+    first, second = a.get('landmarks') or [], b.get('landmarks') or []
+    if len(first) != len(second) or a.get('keypoint_set') != b.get('keypoint_set'):
+        return False
+    seen = lambda point: min(point.get('visibility', 1.), point.get('presence', 1.)) >= min_visibility
+    gaps = sorted(math.dist((p['x'], p['y']), (q['x'], q['y'])) for p, q in zip(first, second) if seen(p) and seen(q))
+    if len(gaps) < min_joints:
+        return False
+    height = max(a['bbox']['height'], b['bbox']['height'], 1e-6)
+    return gaps[len(gaps) // 2] / height <= joints
+
+
+def duplicates(poses, first_seen):
+    """``{duplicate track: kept track}`` among ``{track: pose}`` of one frame (:func:`same_body`). The kept track is the
+    one seen first (``first_seen``: track -> ms; then the larger box, then the track id), so the choice is stable over
+    frames and the same in every module that applies it (the counter counts the track the binding binds)."""
+    order = sorted(poses, key=lambda track: (first_seen.get(track, float('inf')),
+                                             -(poses[track].get('bbox') or {}).get('width', 0) *
+                                             (poses[track].get('bbox') or {}).get('height', 0), str(track)))
+    found = {}
+    for index, track in enumerate(order):
+        if track in found:
+            continue
+        for other in order[index + 1:]:
+            if other not in found and same_body(poses[track], poses[other]):
+                found[other] = track
+    return found
 
 
 def face_reading(pose, indices=MEDIAPIPE_FACE_POINTS, min_visibility=.5):
@@ -133,6 +173,80 @@ def align_face(image, points, *, min_eye_px=12.):
     return cv2.warpAffine(image, matrix, (112, 112), borderValue=0.0)
 
 
+# Head points (nose, eyes, ears) and shoulders of each keypoint set, for the region a face detector looks in.
+HEAD_POINTS = {'coco_wholebody133': ((0, 1, 2, 3, 4), (5, 6)), 'mediapipe33': ((0, 2, 5, 7, 8), (11, 12))}
+HEAD_REGION = 1.3       # the region's side, in shoulder widths (a frontal face is about 0.4 of it)
+
+
+def head_region(image, pose, *, min_visibility=.1, scale=HEAD_REGION, min_px=24, max_px=448, points=None):
+    """A square crop centred on a pose's head (the mean of its visible nose, eye and ear points), ``scale`` shoulder
+    widths a side (without both shoulders: four times the spread of the head points, at least a third of the box
+    width), for a face detector (:class:`gamst.providers.face_detect.DetectedFaceEmbedder`); larger than ``max_px``:
+    shrunk to it. None without a visible head point, or when the square is smaller than ``min_px`` or mostly outside."""
+    import cv2
+    np = _np()
+    heads, shoulders = (points or HEAD_POINTS).get(pose.get('keypoint_set') or 'mediapipe33', (None, None))
+    marks, box = pose.get('landmarks') or [], pose.get('bbox')
+    if heads is None or not box:
+        return None
+    height, width = image.shape[:2]
+
+    def point(index):
+        if index >= len(marks):
+            return None
+        mark = marks[index]
+        if min(mark.get('visibility', 1.), mark.get('presence', 1.)) < min_visibility:
+            return None
+        return float(mark['x']) * width, float(mark['y']) * height
+    head = [p for p in (point(i) for i in heads) if p is not None]
+    if not head:
+        return None
+    cx, cy = sum(p[0] for p in head) / len(head), sum(p[1] for p in head) / len(head)
+    sides = [point(i) for i in shoulders]
+    if sides and all(sides):
+        side = scale * math.dist(*sides)
+    else:
+        spread = max(max(p[0] for p in head) - min(p[0] for p in head), max(p[1] for p in head) - min(p[1] for p in head))
+        side = 4 * spread
+    side = max(side, float(box['width']) * width / 3)
+    half = side / 2
+    x0, y0, x1, y1 = int(round(cx - half)), int(round(cy - half)), int(round(cx + half)), int(round(cy + half))
+    if x1 - x0 < min_px:
+        return None
+    cx0, cy0, cx1, cy1 = max(0, x0), max(0, y0), min(width, x1), min(height, y1)
+    if (cx1 - cx0) * (cy1 - cy0) < .4 * (x1 - x0) * (y1 - y0):
+        return None
+    region = np.zeros((y1 - y0, x1 - x0, 3), image.dtype)      # outside the frame: black, so the head stays centred
+    region[cy0 - y0:cy1 - y0, cx0 - x0:cx1 - x0] = image[cy0:cy1, cx0:cx1]
+    if region.shape[0] > max_px:
+        region = cv2.resize(region, (max_px, max_px), interpolation=cv2.INTER_AREA)
+    return region
+
+
+def points_region(image, points, *, scale=3.):
+    """A square crop centred on five face points, ``scale`` times their extent a side (for a region face embedder given
+    a face another model found, e.g. the active speaker's)."""
+    if points is None:
+        return None
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    side = scale * max(max(xs) - min(xs), max(ys) - min(ys), 1.)
+    landmarks = [dict(x=(sum(xs) / len(xs)) / image.shape[1], y=(sum(ys) / len(ys)) / image.shape[0], visibility=1.)]
+    box = dict(width=side / image.shape[1])
+    return head_region(image, dict(keypoint_set='single', landmarks=landmarks, bbox=box), scale=1., points={'single': ((0,), ())})
+
+
+def face_crop(embedder, image, pose, indices=MEDIAPIPE_FACE_POINTS):
+    """What a face embedder is given for one pose: the ArcFace-aligned crop from the pose model's own face points
+    (``face_input`` 'aligned', LVFace alone), or the region around the head (``face_input`` 'region': the embedder finds
+    the face and its five points itself, :class:`gamst.providers.face_detect.DetectedFaceEmbedder`). None: nothing to
+    look at."""
+    if getattr(embedder, 'face_input', 'aligned') == 'region':
+        return head_region(image, pose)
+    height, width = image.shape[:2]
+    chosen, visibility = face_reading(pose, indices)
+    return align_face(image, face_points(pose.get('landmarks') or [], width, height, chosen, min_visibility=visibility))
+
+
 def body_box(bbox, width, height, *, pad=.1):
     """Pixel box (x0, y0, x1, y1) of a normalized pose box grown by ``pad`` of its size, clipped."""
     x, y, w, h = (float(bbox[key]) for key in ('x', 'y', 'width', 'height'))
@@ -143,7 +257,7 @@ def body_box(bbox, width, height, *, pad=.1):
     return (x0, y0, x1, y1) if x1 - x0 >= 8 and y1 - y0 >= 16 else None
 
 
-def body_crop(image, bbox, *, pad=.1, size=(128, 384)):
+def body_crop(image, bbox, *, pad=.1, size=(128, 256)):
     """BGR crop of the person resized to ``size`` (width, height), or None for a tiny box."""
     import cv2
     height, width = image.shape[:2]
@@ -163,6 +277,62 @@ def _verify(path, expected):
     if expected is not None and value != expected:
         raise ValueError(f'{path} does not match its pinned sha256 {expected}')
     return value
+
+
+DEVICES = ('cpu', 'coreml', 'cuda')
+COREML_UNITS = ('CPUAndGPU', 'ALL', 'CPUOnly', 'CPUAndNeuralEngine')
+# CoreML default for these models: the GPU in fp32. Measured on the owner's clips (docs/measurements/
+# identity-coreml-2026-11-30.md): CPUAndGPU gave the CPU's embeddings and decisions; ALL (with the Neural Engine) and
+# CPUOnly are options.
+COREML_DEFAULT_UNITS = 'CPUAndGPU'
+COREML_DISABLED_OPTIMIZERS = ('MatMulAddFusion',)
+
+
+def onnx_session(path, *, device='cpu', compute_units=COREML_DEFAULT_UNITS, cache_dir=None, providers=None,
+                 free_size=1, sha256=None):
+    """ONNX Runtime session on the CPU, on Apple's CoreML execution provider (``device='coreml'``: ML Program format,
+    ``compute_units`` CPUAndGPU / ALL / CPUOnly / CPUAndNeuralEngine) or on the CUDA execution provider
+    (``device='cuda'``, ``onnxruntime-gpu``; refused if CUDA does not take the session). Free input dimensions are fixed
+    to ``free_size`` (one crop per call; a detector's free height and width: its input size).
+
+    CoreML: the graph is first rewritten so that CoreML takes all of it (:func:`gamst.providers.onnx_rewrite.
+    split_rank5_gathers`: exact, the weights untouched), and the compiled model is kept in one folder per model, unit
+    and input size (:func:`gamst.providers.rtmw_pose.coreml_cache`: ``cache_dir``, else ``$GAMST_COREML_CACHE``, else
+    ``cache/coreml`` beside the weights' root), reused by every run; temporary copies of killed workers are removed.
+    ``sha256``: the file's digest when the caller has it (it names the cache folder)."""
+    import onnxruntime
+    if device not in DEVICES:
+        raise ValueError("device is 'cpu', 'coreml' or 'cuda'")
+    source = str(path)
+    if providers is None and device == 'coreml':
+        from .onnx_rewrite import split_rank5_gathers
+        from .rtmw_pose import clear_dead_coreml_temp, coreml_cache, coreml_providers
+        if compute_units not in COREML_UNITS:
+            raise ValueError(f"compute_units is one of {', '.join(COREML_UNITS)}")
+        sha256 = sha256 or _verify(path, None)
+        clear_dead_coreml_temp()
+        # bytes have no path for ONNX Runtime to key its cache on: the key is the file's digest (alphanumeric only)
+        source, _ = split_rank5_gathers(Path(path).read_bytes(), cache_key=f'gamst{sha256[:32]}nofuse')
+        providers = coreml_providers(compute_units, coreml_cache(path, cache_dir), sha256, f'nofuse-{free_size}')
+        # ONNX Runtime's MatMul + Add fusion makes Gemm nodes whose weights the CoreML EP writes transposed into the
+        # model text instead of its weight file: off, LVFace-B compiled to 1.3 GB instead of 1.9 GB (PersonViT-B 0.65
+        # instead of 1.6), loaded in 16-18 s instead of 47 and ran 11.8 instead of 14.5 ms, the output the same
+        # (docs/measurements/identity-coreml-2026-11-30.md). CoreML compiles the graph itself.
+        extra = dict(disabled_optimizers=list(COREML_DISABLED_OPTIMIZERS))
+    else:
+        extra = {}
+    from ..resources import session_options
+    options = session_options()      # the run's CPU budget (gamst/resources.py)
+    probe = onnxruntime.InferenceSession(source, providers=['CPUExecutionProvider'])
+    for item in probe.get_inputs():     # one crop per call: a fixed batch, which CoreML compiles whole
+        for dimension in item.shape:
+            if isinstance(dimension, str):
+                options.add_free_dimension_override_by_name(dimension, free_size)
+    del probe
+    if providers is None and device == 'cuda':
+        from .rtmw_pose import cuda_session
+        return cuda_session(path, options)
+    return onnxruntime.InferenceSession(source, options, providers=providers or ['CPUExecutionProvider'], **extra)
 
 
 # ---------------------------------------------------------------- identity gallery and embedding backends
@@ -200,17 +370,21 @@ class LVFaceEmbedder:
     The model does not normalise its output; :func:`cosine` does.
     """
 
+    face_input = 'aligned'      # it is given an aligned 112 x 112 face (person_match.face_crop)
+
     def __init__(self, session, model_id):
         self.session, self.model_id = session, model_id
         self.input_name = session.get_inputs()[0].name
         self.output_name = session.get_outputs()[0].name
 
     @classmethod
-    def from_local(cls, path, *, sha256=None, providers=None):
-        import onnxruntime
+    def from_local(cls, path, *, sha256=None, providers=None, device='cpu', compute_units=COREML_DEFAULT_UNITS,
+                   cache_dir=None):
         digest = _verify(path, sha256)
-        session = onnxruntime.InferenceSession(str(path), providers=providers or ['CPUExecutionProvider'])
-        return cls(session, f'lvface:{digest[:16]}')
+        model = cls(onnx_session(path, device=device, compute_units=compute_units, cache_dir=cache_dir, providers=providers,
+                                 sha256=digest), f'lvface:{digest[:16]}')
+        model.embed(_np().zeros((112, 112, 3), 'uint8'))     # CoreML specializes on the first call: here, not on a frame
+        return model
 
     def embed(self, face):
         np = _np()
@@ -224,96 +398,59 @@ class LVFaceEmbedder:
         return [float(v) for v in output.reshape(-1)]
 
 
-class SOLIDERBodyEmbedder:
-    """SOLIDER-REID Swin (tinyvision/SOLIDER-REID, MIT; SOLIDER backbone Apache-2.0): person crop -> 1024-d.
+class ReIDEmbedder:
+    """Whole-body appearance (person re-ID) ONNX: a person crop -> an embedding, compared by cosine.
 
-    Built with the official ``make_model`` from a pinned source checkout and a fine-tuned re-ID
-    checkpoint (``load_param``). Three shims keep the 2023 code importable on torch 2.x without editing
-    it: ``torch._six.container_abcs`` (removed in torch 2) is provided from ``collections.abc``;
-    ``mmcv.runner.load_checkpoint`` (used only to load ImageNet/SOLIDER *pretraining*, which inference
-    from a fine-tuned checkpoint skips via ``MODEL.PRETRAIN_PATH ''``) raises if called; and the backbone
-    is called with an explicit ``semantic_weight`` tensor on the model's device (its default path calls
-    ``.cuda()``). The feature is the backbone's ``global_feat`` (``TEST.NECK_FEAT 'before'``), as in
-    the official test; it is L2-normalised by :func:`cosine`.
+    Default (registry ``vision.body_identity``, owner 2026-11-27 "무조건 SOTA"): PersonViT ViT-B/16 fine-tuned on MSMT17
+    (hustvl/PersonViT; official log: MSMT17 mAP 80.8, Rank-1 92.0 without re-ranking), converted once by
+    :mod:`gamst.providers.personvit_export`: a 256 x 128 crop, mean and std 0.5, the 768-d class token. Option: OSNet-AIN
+    x1.0 MSMT17 (:mod:`gamst.providers.osnet_export`, ImageNet mean and std, 512-d). Both: BGR -> RGB and a plain resize,
+    as in their official test code. The feature is not normalised by the model; :func:`cosine` does. Appearance is
+    evidence about one video only (clothes change): the person binding never trusts it across sessions
+    (:mod:`gamst.person_reference`).
     """
 
-    SOURCE_REVISION = '8c08e1c3255e8e1e51e006bf189e52cc57b009ed'
+    IMAGENET = ((.485, .456, .406), (.229, .224, .225))
 
-    def __init__(self, model, model_id, device, semantic_weight):
-        self.model, self.model_id, self.device, self.semantic_weight = model, model_id, device, semantic_weight
-
-    @staticmethod
-    def _shims():
-        import collections.abc
-        import sys
-        import types
-        import torch
-        if not hasattr(torch, '_six') and 'torch._six' not in sys.modules:
-            six = types.ModuleType('torch._six')
-            six.container_abcs = collections.abc
-            six.string_classes = (str,)
-            six.int_classes = (int,)
-            sys.modules['torch._six'] = six
-        try:
-            from mmcv.runner import load_checkpoint  # noqa: F401  (mmcv < 2 installed: use it)
-        except ImportError:
-            def load_checkpoint(*args, **kwargs):
-                raise RuntimeError('SOLIDER pretraining weights are not loaded for inference')
-            mmcv = sys.modules.setdefault('mmcv', types.ModuleType('mmcv'))
-            runner = types.ModuleType('mmcv.runner')
-            runner.load_checkpoint = load_checkpoint
-            mmcv.runner = runner
-            sys.modules['mmcv.runner'] = runner
+    def __init__(self, session, model_id, *, height=256, width=128, mean=IMAGENET[0], std=IMAGENET[1]):
+        self.session, self.model_id, self.height, self.width = session, model_id, int(height), int(width)
+        self.mean, self.std = tuple(float(v) for v in mean), tuple(float(v) for v in std)
+        self.input_name = session.get_inputs()[0].name
+        self.output_name = session.get_outputs()[0].name
 
     @classmethod
-    def from_local(cls, source, checkpoint, *, sha256=None, config='configs/msmt17/swin_base.yml',
-                   semantic_weight=.2, device='cuda'):
-        import os
-        import subprocess
-        import sys
-        source = os.path.abspath(source)
-        head = subprocess.run(['git', '-C', source, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
-        if head != cls.SOURCE_REVISION:
-            raise ValueError(f'{source} must be tinyvision/SOLIDER-REID at {cls.SOURCE_REVISION}, found {head or "no git"}')
-        digest = _verify(checkpoint, sha256)
-        cls._shims()
-        if source not in sys.path:
-            sys.path.insert(0, source)
-        from config import cfg as base_cfg
-        from model import make_model
-        cfg = base_cfg.clone()
-        cfg.merge_from_file(os.path.join(source, config))
-        cfg.merge_from_list(['MODEL.SEMANTIC_WEIGHT', float(semantic_weight), 'MODEL.PRETRAIN_PATH', '',
-                             'TEST.WEIGHT', str(checkpoint), 'TEST.NECK_FEAT', 'before'])
-        model = make_model(cfg, num_class=1, camera_num=1, view_num=1, semantic_weight=cfg.MODEL.SEMANTIC_WEIGHT)
-        model.load_param(str(checkpoint))
-        model.eval().to(device)
-        return cls(model, f'solider-reid:{digest[:16]}', device, float(semantic_weight))
+    def from_local(cls, path, *, sha256=None, providers=None, height=256, width=128, name='osnet-ain', device='cpu',
+                   compute_units=COREML_DEFAULT_UNITS, cache_dir=None, mean=IMAGENET[0], std=IMAGENET[1]):
+        digest = _verify(path, sha256)
+        model = cls(onnx_session(path, device=device, compute_units=compute_units, cache_dir=cache_dir, providers=providers,
+                                 sha256=digest), f'{name}:{digest[:16]}', height=height, width=width, mean=mean, std=std)
+        model.embed(_np().zeros((height, width, 3), 'uint8'))
+        return model
 
     def embed(self, crop):
-        import torch
         np = _np()
         if crop is None:
             return None
-        tensor = ((crop[:, :, ::-1].astype(np.float32) / 255. - .5) / .5).transpose(2, 0, 1)[None]
-        with torch.inference_mode():
-            x = torch.from_numpy(np.ascontiguousarray(tensor)).to(self.device)
-            weight = torch.full((1, 1), self.semantic_weight, device=self.device)
-            feature, _ = self.model.base(x, semantic_weight=weight)
-        return [float(v) for v in feature.detach().cpu().reshape(-1).tolist()]
+        if crop.shape[:2] != (self.height, self.width):
+            import cv2
+            crop = cv2.resize(crop, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+        rgb = crop[:, :, ::-1].astype(np.float32) / 255.
+        tensor = ((rgb - np.array(self.mean, np.float32)) / np.array(self.std, np.float32)).transpose(2, 0, 1)[None]
+        output = self.session.run([self.output_name], {self.input_name: np.ascontiguousarray(tensor, np.float32)})[0]
+        return [float(v) for v in output.reshape(-1)]
 
 
 async def enroll_person(face_embedder, body_embedder, images, poses, face_indices=MEDIAPIPE_FACE_POINTS):
     """Face/body embeddings of the owner's enrollment frames (one visible person each). Images are not kept."""
     faces, bodies = [], []
     for image, pose in zip(images, poses):
-        height, width = image.shape[:2]
-        landmarks = pose.get('landmarks') or []
         if face_embedder is not None:
-            indices, visibility = face_reading(pose, face_indices)
-            face = align_face(image, face_points(landmarks, width, height, indices, min_visibility=visibility))
+            face = face_crop(face_embedder, image, pose, face_indices)
             if face is not None:
-                faces.append(await embed(face_embedder, face))
+                try:
+                    faces.append(await embed(face_embedder, face))
+                except ValueError:      # no face the model can use
+                    pass
         if body_embedder is not None and pose.get('bbox'):
             crop = body_crop(image, pose['bbox'])
             if crop is not None:
@@ -418,16 +555,16 @@ class TargetPerson:
             self.gallery.session.clear()
 
     async def _score(self, track, pose, image, ts):
-        height, width = image.shape[:2]
         state = self._tracks.setdefault(track, dict(face=None, face_ms=None, body=None, body_ms=None))
         state['seen_ms'] = ts
         if self.face is not None and self.gallery.face is not None and \
                 (state['face_ms'] is None or ts - state['face_ms'] >= self.face_every_ms):
-            indices, visibility = face_reading(pose, self.face_indices)
-            crop = align_face(image, face_points(pose.get('landmarks') or [], width, height, indices,
-                                                 min_visibility=visibility))
+            crop = face_crop(self.face, image, pose, self.face_indices)
             if crop is not None:
-                state['face'], state['face_ms'] = self.gallery.face_score(await embed(self.face, crop)), ts
+                try:
+                    state['face'], state['face_ms'] = self.gallery.face_score(await embed(self.face, crop)), ts
+                except ValueError:      # the region had no usable face
+                    pass
         if self.body is not None and pose.get('bbox') and \
                 (state['body_ms'] is None or ts - state['body_ms'] >= self.body_every_ms):
             crop = body_crop(image, pose['bbox'])

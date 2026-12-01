@@ -38,8 +38,9 @@ How the current state measures up against this philosophy:
 | LLM changes *what* is counted in words | yes: `set_instruction`, `propose_movement`, `set_count_mode` |
 | "when did it happen" is indexed | yes: `count_events`, `get_timeline` (start/end), `search_retained` (past records, no model run) |
 | realtime answers through GAMST | yes: MCP queries; `create_watch` pushes alarms |
-| LLM sets *who* | **not yet**: person enrollment is CLI only (`recipe enroll --person`). Planned: MCP `enroll_person` and `who` in `set_instruction` |
-| conversational UX | **not yet**: demos so far are CLI and HUD. Planned: a demo where the LLM answers "how many shotguns, when?" only through GAMST MCP |
+| LLM sets *who* | yes (PR `feat/person-identity`): MCP `enroll_person` (photos, a video range or camera seconds, consent, the same check) and `who` in `set_instruction`, `count_events`, `get_timeline`; refused without a checked few-shot reference ([person-identity.md](person-identity.md)) |
+| LLM composes the pipeline | yes (PR `feat/compose-recipe`): MCP `compose_recipe` / `gamst recipe compose` turn a structured request (inputs, who, what, mode, timing) into a validated recipe with a reason per choice, or one sentence per missing piece ([compose-recipe.md](compose-recipe.md)) |
+| conversational UX | a scripted demo (PR `feat/compose-recipe`, `docs/demo/conversation/`): the LLM side answers "감스트가 샷건을 몇 번 쳤어? 언제?" only through MCP (`compose_recipe` start+wait, `count_events`, `get_timeline`): 16, all 감스트, with each end time; "뽀또라고 몇 번 말했어?" from an earlier run's stored records (8 counted, 2 uncertain), not re-run (hosted ASR). The answer sentence is a template standing in for the LLM; no real LLM was connected |
 
 ## 2. Integrated structure (owner-approved)
 
@@ -102,12 +103,12 @@ The structure answers these questions:
 
 | what | zero-shot (text) | few-shot (examples) | state |
 |---|---|---|---|
-| **who** (person) | no: a name or description does not identify a person | **required**: photo, video range ("this person at 0:12"), camera seconds | video range / camera enrollment exists; **photo enrollment to add**; not measured on real people; LVFace and the appearance model are not on this Mac yet |
+| **who** (person) | no: a name or description does not identify a person | **required**: photo, video range ("this person at 0:12"), camera seconds | photo, video range and camera enrollment exist and are checked (refused with guidance); LVFace-B and OSNet-AIN (appearance) are on this Mac; identity consistency measured on two testbed clips, accuracy unmeasured (no owner labels yet) |
 | **voice** | no | same-microphone recording, file, range of the same recording, automatic main speaker | exists; four owner clips 30/33 right (v8) |
 | **action** | yes: text → rule written by the LLM over MCP (`propose_movement`), or VLM proposals confirmed by the owner. GAMST has no hidden LLM | yes: 3+ example clips (+ negatives) | shotgun text → rule 16/16; example clips 15/16 offline (MediaPipe) |
 | **words** | yes: terms, spellings, `word:W`, `word:W*` | – | exists (kept) |
 
-Enforcement (to build): an instruction with `who` and no person reference, or with a reference that fails the quality check, is refused. The refusal says which few-shot is missing and how to provide it, in the same words on the CLI, in MCP and on the HUD. A person reference needs a consent record.
+Enforcement (built, `gamst/person_reference.py`): an instruction with `who` and no person reference, or with a reference that fails the quality check, is refused. The refusal says which few-shot is missing and how to provide it, in the same words on the CLI, in MCP and on the HUD. A person reference needs a consent record.
 
 Identity looks at the whole person, not the face only. The score combines:
 
@@ -118,6 +119,16 @@ Identity looks at the whole person, not the face only. The score combines:
 Clothes change between broadcasts, so appearance is trusted within one video only. In a new video the person is confirmed again by face or voice.
 
 The appearance model registered today, SOLIDER, is a problem. It is on Google Drive only, has no digest, has a CUDA-only adapter, and its training-data terms need review. It will be replaced by a model chosen by these criteria: official release, permissive licence, published digest, 500 MB or less (decision 44).
+Replaced the same day by the owner's decision "무조건 SOTA" (non-commercial terms and Google Drive releases accepted, GAMST
+is not used commercially): **PersonViT ViT-B/16 MSMT17** (official MSMT17 mAP 80.8 / R1 92.0 without re-ranking, the best
+same-domain result with released weights; measured against OSNet in
+[measurements/person-identity-2026-11-27.md](measurements/person-identity-2026-11-27.md) section 11). OSNet stays an
+option. First choice (2026-11-27, under the earlier criteria): OSNet-AIN x1.0 trained on MSMT17, from the authors' own Hugging Face repository (`kaiyangzhou/osnet`,
+MIT model card, sha256 published, 17.3 MB), converted once to ONNX. It is the only candidate that met every criterion; the
+more accurate ones (SOLIDER, CLIP-ReID, TransReID, PASS: Google Drive only, no digest; PersonViT: weights "cc" without a
+variant and LUPerson non-commercial pretraining; fast-reid: no published digest) did not. Its published number is
+cross-domain only (MSMT17 -> Market-1501 R1 70.1 / mAP 43.3), well below SOLIDER's same-domain figures. Details:
+[measurements/person-identity-2026-11-27.md](measurements/person-identity-2026-11-27.md).
 
 ## 4. Movement counting: one model, realtime and post modes
 
@@ -207,9 +218,9 @@ So the misses come from GAMST's side: person choice, the shoulder-width definiti
 
 **Can models be swapped?** Yes: `--pose` selects MediaPipe or RTMW (Sapiens2 being added), and the same rule file works. The exception is target-person face alignment (above).
 
-**Does the Pipeline wire models by itself?** Yes, once a recipe names its parts: `consumes` links them, and `plan_setup` picks models for the hardware. Choosing or composing the recipe for a request is the agent's job. There are 6 recipes today (coin-flip, person-action-count, person-term-count, person-voice-style-count, rotation, scene). Recipes are used as they are or customised: `set_instruction`, `--with`/`--without`, `configure_pipeline_module`, `--set`. Owner requirement: a request without a recipe is composed by the agent at once, through the new MCP tool `compose_recipe`.
+**Does the Pipeline wire models by itself?** Yes, once a recipe names its parts: `consumes` links them, and `plan_setup` picks models for the hardware. Choosing or composing the recipe for a request is the agent's job. There are 6 recipes today (coin-flip, person-action-count, person-term-count, person-voice-style-count, rotation, scene). Recipes are used as they are or customised: `set_instruction`, `--with`/`--without`, `configure_pipeline_module`, `--set`. Owner requirement: a request without a recipe is composed by the agent at once, through the new MCP tool `compose_recipe`. Built: [compose-recipe.md](compose-recipe.md).
 
-**What is the semantic module?** `semantic` (Qwen3.5 VLM endpoint) reads the last 4 s every 500 ms and writes a scene state. It is OFF by default in all three recipes that have it, and stays off (owner: not needed). Owner requirement: to tell a story it must know cause and effect before and after, so states form a **causal state chain**. Each state links the previous state, what changed, and the events that caused it. Independent 4 s snapshots are not enough.
+**What is the semantic module?** `semantic` (Qwen3.5 VLM endpoint) reads the last 4 s every 500 ms and writes a scene state. It is OFF by default in all three recipes that have it, and stays off (owner: not needed). Owner requirement: to tell a story it must know cause and effect before and after, so states form a **causal state chain**. Each state links the previous state, what changed, and the events that caused it. Independent 4 s snapshots are not enough. Built (still OFF): each `vision.streaming_semantic` record carries `chain` (`previous_state_id`, a field diff, `caused_by` record ids of movements, words, bindings and utterances that ended since the previous state, attribution by interval, not a proven cause); MCP `explain_state` walks it backwards, bounded ([compose-recipe.md](compose-recipe.md)). Tested with a stand-in model only; no VLM endpoint was called.
 
 ## 6. Ultralytics sports and the sports track
 
@@ -251,9 +262,16 @@ The owner's request: build the sports analysis Ultralytics claims as a recipe ca
 | CI on PR #373 | fixed: shared frame memory imported numpy for every frame; the core CI job has no numpy. After the fix the failures equal Main's (32), plus motion-provider, which also fails on Main (no tests ran) |
 | one-model movement counting, no skips, L2 correction, realtime / post, memory budget | in progress, PR #373 |
 | Sapiens2 1B opt-in | downloaded (5.7 GB); measured runs in progress (an fp32 profile took free memory to 1-6% and the guard stopped it) |
-| person few-shot enforcement, face + appearance, photo enrollment, LVFace-B (455 MB), `person_binding`, `enroll_person` | next |
-| `compose_recipe`, semantic causal state chain | next |
-| conversational demo (LLM answers only through GAMST MCP) | after the above |
+| person few-shot enforcement, face + appearance, photo enrollment, LVFace-B (455 MB), `person_binding`, `enroll_person` | built (Draft PR #374 on `feat/person-identity`, against PR #373). The binding runs with nobody enrolled, so MCP can enroll mid-run. Faces are scored beside the pose lane, never in it. Tracker swaps are continued by box overlap. Realtime keeps up with 0 pose frames lost. Accuracy waits for the owner's labelled multi-person clips; the appearance threshold 0.8 is provisional. |
+| `compose_recipe`, semantic causal state chain | built (Draft PR on `feat/compose-recipe`, against PR #374): composed plans equal the hand-assembled recipes in tests (issue #369's acceptance); the chain is tested with a stand-in VLM, never with an endpoint |
+| conversational demo (LLM answers only through GAMST MCP) | built: scripted MCP client, transcript `docs/demo/conversation/transcript-2026-11-27.txt` (shotgun 16/16 on `b.mp4`, all 감스트; words from the stored run m1). A real LLM client has not been connected |
 | sports recipes | separate PR (`feat/sports-recipes`) |
 | owner-labelled multi-person clips | needed from the owner to measure identity |
 | merge of PR #373 | after the owner sees its results |
+| owner-labelled multi-person clips | delivered 2026-11-28 (PR #378, `docs/ground-truth/2026-11-28/`): 관제탑 46 감스트 + 22 other actions, 맨까송 16 감스트 punches, identity segments |
+| a given person's given action: text, clips or both (decisions 58-63) | built (Draft PR on `feat/action-spec`, against `feat/compose-recipe`): rule skeleton from the text, numbers calibrated from the clips, count = rule AND example, search = OR, evidence on every event; who needs a text and photos (CLI, MCP, `compose_recipe`). Measured on the owner's truth, in-sample and held out by scene: [measurements/action-spec-2026-11-28.md](measurements/action-spec-2026-11-28.md) |
+| small VLM plan (decision 65) | needed; not written yet |
+| person-identity recall on the owner's truth | built (Draft PR on `feat/identity-recall`, against `feat/action-spec`): misses counted by cause first (the pose face points were not the bottleneck); SCRFD face detector option (`lvface.b_scrfd`), `reject_after`, `reach_back`, `wait_for_scores`, within-scene appearance (off: no measurable effect); thresholds picked on halves of the scenes. Post mode now waits for the face and body scores (none dropped). Real runs with the chosen settings: 감스트 named on 70.0 → 77.1 % (관제탑) and 53.1 → 64.7 % (맨까송) of his frames, precision 99.6 → 99.8 % and 82.0 → 77.8 % (98.0 % without one segment whose label is in question); action F1 0.878 → 0.851 (관제탑 search; 0.897 without waiting), 0.829 → 0.861 (count), 0.462 → 0.600 (맨까송 punch): [measurements/identity-recall-2026-11-28.md](measurements/identity-recall-2026-11-28.md). Thresholds and the detector stay options |
+| owner's truth: two people both labelled 감스트 at once (관제탑 331-420 s), 감스트's framed photo labelled 감스트 (맨까송), one 맨까송 segment labelled "other" whose note says 감스트 | asked; scores are given with and without those frames |
+| HUD setup step (the user-defined input module, before the run) | built (Draft PR on `feat/hud-setup`, against `feat/action-spec`): `gamst recipe hud` shows input, who (text + photos with the person check), what (action text + rule, clips trimmed in the window with the person clicked, words), mode and timing in the live window; validated by `compose.validate_request` (the rules of `compose_recipe`), Start composes and runs in the same window ([hud-demo.md](hud-demo.md) section 0). 2026-11-28 (owner): the input kind is detected from the file or device (`--input`), no consent is asked for the camera, microphone or recognition (installing is the consent; the person file's record is filled in), a paid hosted call still waits after its cost notice |
+| live view: per person, timeline, evidence, LATE, pose model, selected box | built (same PR): count per person by the binding (as `count_events`), each occurrence on a timeline strip with its evidence card (rule steps with times, nearest example with its distance), L2 corrections marked LATE, the pose model chosen and the modules / models left out, the selected person's box (others faint, `a` all), Korean text. Run on the 관제탑 clip (post, first 90 s) and on `b.mp4` replayed as a camera; screenshots stay local |

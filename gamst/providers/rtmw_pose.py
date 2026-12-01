@@ -18,8 +18,9 @@ the pose model then runs once on all their crops. Measured on an M2 Pro (CoreML,
 per crop for 4-8 (docs/measurements/testbed-2026-11-26.md). In a batch, a frame without a detection uses the box of
 the latest frame before the batch.
 
-``device``: ``cpu`` (ONNX Runtime CPU) or ``coreml`` (ONNX Runtime CoreML execution provider, ML Program format, on
-the GPU and CPU: ``compute_units``; macOS). Joint positions leave the worker only as the private payload of
+``device``: ``cpu`` (ONNX Runtime CPU), ``coreml`` (ONNX Runtime CoreML execution provider, ML Program format, on
+the GPU and CPU: ``compute_units``; macOS) or ``cuda`` (ONNX Runtime CUDA execution provider, ``onnxruntime-gpu``; one
+session takes every batch size, all crops of a call in one run; refused if CUDA does not take the session). Joint positions leave the worker only as the private payload of
 ``rtmw.pose`` and leave the module only as the derived input ``joints`` (:class:`PoseChannels` reads them with
 ``mapping=COCO_WHOLEBODY_BODY``).
 """
@@ -38,6 +39,16 @@ COCO_WHOLEBODY_BODY = dict(left_shoulder=5, right_shoulder=6, left_elbow=7, righ
                            right_wrist=10, left_hip=11, right_hip=12, left_knee=13, right_knee=14,
                            left_ankle=15, right_ankle=16)
 MIN_VISIBILITY = .3     # rtmlib's keypoint threshold (``format_result``, ``draw_skeleton``)
+# Hand joints are gated on RTMW's raw keypoint score (``raw_score``), not the 0..1 ``visibility`` it is clipped to:
+# hands not in view score about 1.6-6.7 raw, so the clipped value (1) passed them all. Measured on the owner's 맨까송
+# clip (80 hand crops judged by eye, docs/measurements/testbed-2026-11-26.md "Hand joints"): 3.0 keeps 9 of 9 fists
+# and 26 of 28 open hands and drops 27 of 43 crops with no hand in view. Body joints keep 0.3: rtmlib's gate is on the
+# raw score too, and below 1 clipping changes nothing.
+# Both are the built-in defaults of what the rule refinements hand_score_gate and pose_crop_scale set on a recipe's
+# module items (gamst/rules/refinements/; --set refine.<id>=off|on, refine.<id>.<param>=VALUE).
+HAND_MIN_RAW_SCORE = 3.
+UPSTREAM_BOX_SCALE = 1.25   # an upstream box's crop, every frame: grown as track_box grows the box around keypoints
+RAW_LIMIT = 100.        # the private payload's bound (``private_payload.CONTRACTS``); raw scores measured are below 12
 DEVICES = ('cpu', 'coreml', 'cuda', 'auto')    # auto: CUDA, else CoreML, else CPU (what onnxruntime offers here)
 COMPUTE_UNITS = ('ALL', 'CPUAndGPU', 'CPUOnly', 'CPUAndNeuralEngine')
 # One call of the worker: at most MAX_FRAMES consecutive frames and MAX_POSES people in each (the private payload
@@ -63,7 +74,7 @@ def _sha256(path):
 def check_config(config):
     """The worker's settings, refused before anything starts."""
     known = {'path', 'sha256', 'det_path', 'det_sha256', 'device', 'compute_units', 'det_every_ms', 'max_poses',
-             'det_score', 'input_size', 'max_crops', 'fixed_batches', 'cache_dir'}
+             'det_score', 'input_size', 'max_crops', 'fixed_batches', 'cache_dir', 'detector_only'}
     if set(config) - known or not {'path', 'sha256', 'det_path', 'det_sha256'} <= set(config):
         raise ValueError(f'rtmw.pose needs path, sha256, det_path, det_sha256; optional {sorted(known)}')
     if config.get('device', 'cpu') not in DEVICES or config.get('compute_units', 'CPUAndGPU') not in COMPUTE_UNITS:
@@ -92,7 +103,36 @@ def coreml_cache(weights, cache_dir=None):
     return Path(folder)
 
 
+def coreml_providers(compute_units, cache, sha, name, **extra):
+    """ONNX Runtime providers for one CoreML session (ML Program, ``compute_units``), CPU behind it. With ``cache`` (from
+    :func:`coreml_cache`): one compiled copy per model, unit and ``name`` (e.g. a batch size) in
+    ``<cache>/<sha[:16]>-<units>-<name>``, reused by every run; without it CoreML writes a 200-400 MB copy per session
+    into $TMPDIR, left behind whenever a worker is killed. ``extra``: more CoreML options (:data:`DETECTOR_COREML`)."""
+    options = {'ModelFormat': 'MLProgram', 'MLComputeUnits': compute_units, **extra}
+    if cache is not None:
+        folder = Path(cache) / f'{sha[:16]}-{compute_units}-{name}'
+        folder.mkdir(parents=True, exist_ok=True)
+        options['ModelCacheDirectory'] = str(folder)
+    return [('CoreMLExecutionProvider', options), 'CPUExecutionProvider']
+
+
 TEMP_NAME = r'onnxruntime-[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}-(\d+)-[0-9A-F]+(\.mlmodelc|\.mlpackage)?'
+
+
+def cuda_session(path, options=None):
+    """An ONNX Runtime session on the CUDA execution provider (``onnxruntime-gpu``), refused when CUDA did not take it:
+    ONNX Runtime falls back to the CPU silently, and a CPU run would then be reported as a GPU one."""
+    import onnxruntime as ort
+    # CUDA and cuDNN from their PyPI wheels (``onnxruntime-gpu[cuda,cudnn]``) are not on the loader's path: loaded
+    # here first (ONNX Runtime >= 1.21), else the CUDA provider fails to load (libcublasLt) and the CPU takes over.
+    if getattr(ort, 'preload_dlls', None) is not None:
+        ort.preload_dlls()
+    session = ort.InferenceSession(str(path), options, providers=[('CUDAExecutionProvider', {'device_id': 0}),
+                                                                   'CPUExecutionProvider'])
+    if 'CUDAExecutionProvider' not in session.get_providers():
+        raise RuntimeError(f'{Path(path).name}: the CUDA execution provider is not available '
+                           f'(onnxruntime {ort.__version__}: {ort.get_available_providers()})')
+    return session
 
 
 def clear_dead_coreml_temp(folder=None):
@@ -139,67 +179,51 @@ class RTMWModels:
 
     def __init__(self, path, sha256, det_path, det_sha256, *, device='cpu', compute_units='CPUAndGPU', det_every_ms=0,
                  max_poses=4, det_score=None, input_size=(288, 384), max_crops=MAX_CROPS, fixed_batches=FIXED_BATCHES,
-                 cache_dir=None):
+                 cache_dir=None, detector_only=False):
+        """``detector_only``: the YOLOX person detector alone (:meth:`detect`), for the upstream person-track lane
+        (:mod:`gamst.providers.person_tracks`); the pose model is not loaded."""
         check_config(dict(path=path, sha256=sha256, det_path=det_path, det_sha256=det_sha256, device=device,
                           compute_units=compute_units, det_every_ms=det_every_ms, max_poses=max_poses,
                           max_crops=max_crops, fixed_batches=list(fixed_batches)))
-        for weights, expected in ((path, sha256), (det_path, det_sha256)):
+        for weights, expected in ((path, sha256), (det_path, det_sha256)) if not detector_only else ((det_path, det_sha256),):
             if not Path(weights).is_file() or _sha256(weights) != expected:
                 raise ValueError(f'{weights} is missing or does not match its pinned sha256')
         import numpy as np
         import onnxruntime as ort
         from rtmlib import RTMPose, YOLOX
-        if device in ('auto', 'cuda') and callable(getattr(ort, 'preload_dlls', None)):
-            try:        # onnxruntime-gpu >= 1.21 loads pip-installed CUDA / cuDNN libraries only when asked
-                ort.preload_dlls()
-            except Exception:
-                pass
+        from ..resources import session_options
         if device == 'auto':        # gamst.accel's rule for an ONNX model: the fastest provider this runtime has
+            if getattr(ort, 'preload_dlls', None) is not None:
+                ort.preload_dlls()      # pip-installed CUDA libraries are found only when asked (cuda_session)
             available = ort.get_available_providers()
             device = 'cuda' if 'CUDAExecutionProvider' in available else \
                 'coreml' if 'CoreMLExecutionProvider' in available else 'cpu'
         self.device = device
-        self._fixed = {}
+        self._fixed, self.detector_only = {}, bool(detector_only)
         self.detector = YOLOX(str(det_path), model_input_size=(640, 640), backend='onnxruntime', device='cpu')
         if det_score is not None:
             self.detector.score_thr = float(det_score)
-        self.pose = RTMPose(str(path), model_input_size=tuple(input_size), backend='onnxruntime', device='cpu')
-        if device == 'cuda':
-            # onnxruntime-gpu's CUDA provider; one session per fixed batch size, as on CoreML, so a batch never
-            # re-plans the graph
-            cuda = [('CUDAExecutionProvider', {'cudnn_conv_algo_search': 'HEURISTIC'}), 'CPUExecutionProvider']
-            self.detector.session = ort.InferenceSession(str(det_path), providers=cuda)
-            self.pose.session = ort.InferenceSession(str(path), providers=cuda)
-            for size in sorted(set(fixed_batches), reverse=True):
-                options = ort.SessionOptions()
-                options.add_free_dimension_override_by_name('batch', int(size))
-                self._fixed[int(size)] = ort.InferenceSession(str(path), options, providers=cuda)
-            height, width = self.pose.model_input_size[1], self.pose.model_input_size[0]
-            name = self.pose.session.get_inputs()[0].name
-            for size, session in [(1, self.pose.session), *self._fixed.items()]:
-                session.run(None, {name: np.zeros((size, 3, height, width), 'f4')})
-            if self.pose.session.get_providers()[0] != 'CUDAExecutionProvider':
-                device = self.device = 'cpu'     # the CUDA provider did not load: say so, the sessions run on the CPU
+        self.pose = None if detector_only else RTMPose(str(path), model_input_size=tuple(input_size),
+                                                       backend='onnxruntime', device='cpu')
         if device == 'coreml':
-            cache = coreml_cache(path, cache_dir)
+            cache = coreml_cache(det_path if detector_only else path, cache_dir)
             clear_dead_coreml_temp()
 
             def providers(sha, name, **extra):
-                # one compiled copy per model, unit and batch size, reused by every run (without it CoreML writes a
-                # 200-400 MB copy per session into $TMPDIR, left behind whenever a worker is killed)
-                options = {'ModelFormat': 'MLProgram', 'MLComputeUnits': compute_units, **extra}
-                if cache is not None:
-                    folder = cache / f'{sha[:16]}-{compute_units}-{name}'
-                    folder.mkdir(parents=True, exist_ok=True)
-                    options['ModelCacheDirectory'] = str(folder)
-                return [('CoreMLExecutionProvider', options), 'CPUExecutionProvider']
-            self.detector.session = ort.InferenceSession(str(det_path), providers=providers(
+                return coreml_providers(compute_units, cache, sha, name, **extra)
+            self.detector.session = ort.InferenceSession(str(det_path), session_options(), providers=providers(
                 det_sha256, 'det-static', **DETECTOR_COREML))
-            self.pose.session = ort.InferenceSession(str(path), providers=providers(sha256, 'dynamic'))
+        if detector_only:
+            self.det_every_ms, self.max_poses, self.max_crops = int(det_every_ms), int(max_poses), int(max_crops)
+            self.version = f'yolox:{det_sha256[:16]}:{device}'
+            self.reset()
+            return
+        if device == 'coreml':
+            self.pose.session = ort.InferenceSession(str(path), session_options(), providers=providers(sha256, 'dynamic'))
             # A session whose batch size changes from call to call specializes again for every new size (about
             # 300 ms on CoreML); one session per fixed size never does. The session above takes what is left.
             for size in sorted(set(fixed_batches), reverse=True):
-                options = ort.SessionOptions()
+                options = session_options()
                 options.add_free_dimension_override_by_name('batch', int(size))
                 self._fixed[int(size)] = ort.InferenceSession(str(path), options, providers=providers(sha256, f'b{size}'))
             # The first call of a CoreML session specializes it (hundreds of ms): done here, not on the first frames.
@@ -207,6 +231,17 @@ class RTMWModels:
             name = self.pose.session.get_inputs()[0].name
             for size, session in [(1, self.pose.session), *self._fixed.items()]:
                 session.run(None, {name: np.zeros((size, 3, height, width), 'f4')})
+        elif device == 'cuda':
+            self.detector.session = cuda_session(det_path)
+            self.pose.session = cuda_session(path)
+            # One session for every batch size (CUDA takes dynamic shapes): all crops of a call in one run. The first
+            # run of each size picks its kernels: done here for every size, not on the first frames.
+            self._fixed = {size: self.pose.session for size in range(int(max_crops), 1, -1)}
+            height, width = self.pose.model_input_size[1], self.pose.model_input_size[0]
+            name = self.pose.session.get_inputs()[0].name
+            for size in range(1, int(max_crops) + 1):
+                self.pose.session.run(None, {name: np.zeros((size, 3, height, width), 'f4')})
+            self.detector(np.zeros((360, 640, 3), 'uint8'))
         self.det_every_ms, self.max_poses, self.max_crops = int(det_every_ms), int(max_poses), int(max_crops)
         self._mean = np.asarray(self.pose.mean, 'f4')
         self._std = np.asarray(self.pose.std, 'f4')
@@ -273,21 +308,35 @@ class RTMWModels:
         batch /= self._std[None, :, None, None]
         return batch
 
-    def infer_batch(self, images, timestamps_ms):
+    def detect(self, image):
+        """The person detector alone on one BGR image: at most ``max_poses`` boxes (x0, y0, x1, y1 pixels), as
+        :meth:`infer_batch` takes them at a detection."""
+        return [list(map(float, box)) for box in self.detector(image)][:self.max_poses]
+
+    def infer_batch(self, images, timestamps_ms, boxes=None):
         """Consecutive frames of one stream -> one (boxes, keypoints, scores) per frame; the pose model runs once for
         all their crops. The detector runs where it is due; a frame where it is not due uses the box around the body
-        keypoints of the latest frame before the batch (``track_box``), or the detection of an earlier frame of it."""
+        keypoints of the latest frame before the batch (``track_box``), or the detection of an earlier frame of it.
+
+        ``boxes`` (one list of pixel boxes per frame): the crops are exactly these, the boxes of the upstream person-track
+        lane for that frame (:mod:`gamst.providers.person_tracks`); no detector and no tracking state here, so every
+        lane that is given a frame's boxes crops the same."""
         import numpy as np
-        boxes_of = []
-        for image, timestamp_ms in zip(images, timestamps_ms):
+        boxes_of, given = [], boxes is not None
+        if given:
+            if len(boxes) != len(images):
+                raise ValueError('rtmw.pose: one list of boxes per frame')
+            boxes_of = [[list(map(float, box)) for box in frame][:MAX_CROPS] for frame in boxes]
+        for image, timestamp_ms in zip(images, timestamps_ms) if not given else ():
             if self._due(timestamp_ms):
-                boxes = [list(map(float, box)) for box in self.detector(image)][:self.max_poses]
-                self._detected_ms, self._boxes = timestamp_ms, boxes or None
+                found = [list(map(float, box)) for box in self.detector(image)][:self.max_poses]
+                self._detected_ms, self._boxes = timestamp_ms, found or None
             boxes_of.append(list(self._boxes or ()))
         crops = [(index, box, *self._crop(images[index], box)) for index, boxes in enumerate(boxes_of) for box in boxes]
         found = [([], np.zeros((0, POINTS, 2), 'f4'), np.zeros((0, POINTS), 'f4')) for _ in images]
         if not crops:
-            self._boxes = None if self.det_every_ms else self._boxes
+            if not given:
+                self._boxes = None if self.det_every_ms else self._boxes
             return found
         name = self.pose.session.get_inputs()[0].name
         outputs = [], []
@@ -308,6 +357,8 @@ class RTMWModels:
         for index, items in per_frame.items():
             found[index] = ([box for box, _, _ in items], np.asarray([p for _, p, _ in items], 'f4'),
                             np.asarray([v for _, _, v in items], 'f4'))
+        if given:
+            return found
         if self.det_every_ms:     # the boxes of the next frames: around the last frame's body keypoints
             height, width = images[-1].shape[:2]
             last_boxes, last_points, last_scores = found[-1]
@@ -322,7 +373,8 @@ def to_poses(boxes, keypoints, scores, width, height):
     poses = []
     for index, (box, points, values) in enumerate(zip(boxes, keypoints, scores)):
         landmarks = [dict(x=float(x) / width, y=float(y) / height, visibility=float(min(1., max(0., score))),
-                          presence=1.) for (x, y), score in zip(points, values)]
+                          presence=1., raw_score=float(min(RAW_LIMIT, max(-RAW_LIMIT, score))))
+                     for (x, y), score in zip(points, values)]
         x0, y0, x1, y1 = (float(v) for v in box)
         x0, x1 = max(0., x0 / width), min(1., x1 / width)
         y0, y1 = max(0., y0 / height), min(1., y1 / height)
@@ -344,24 +396,38 @@ class RTMWPosePlugin(PerceptionPlugin):
     modalities = ('video',)
     owns_process = True
 
-    def __init__(self, remote, *, joints=None, tracker='ocsort', batch=1, opener=None, fork_settings=None):
+    def __init__(self, remote, *, joints=None, tracker='ocsort', batch=1, opener=None, fork_settings=None, tracks=None,
+                 crop_scale=None):
+        """``tracks``: the run's :class:`gamst.providers.person_tracks.TrackTable` (the upstream person-track lane):
+        each frame's crops are exactly its boxes, each pose keeps its ``track_id`` (and ``who`` as the upstream binding
+        knows it now); this module then neither detects nor tracks, in L1, in every L2 interval and in post alike."""
         if type(batch) is not int or not 1 <= batch <= MAX_FRAMES:
             raise ValueError(f'rtmw pose batch is 1..{MAX_FRAMES} frames')
         self.remote, self.joints, self.version = remote, joints, remote.model_id
         self.tracker, self.tracker_name, self.batch = create_tracker(tracker), tracker, batch
         self._opener, self._fork_settings, self.spare = opener, dict(fork_settings or {}), None
+        self.tracks = tracks
+        self.crop_scale = float(UPSTREAM_BOX_SCALE if crop_scale is None else crop_scale)
+        if not 1. <= self.crop_scale <= 2.:
+            raise ValueError('crop_scale is 1..2')
+        if tracks is not None:
+            self.version, self.tracker_name = f'{self.version}:upstream', 'upstream'
         if opener is None:
             self.fork = None
 
     async def fork(self):
         """Another worker of the same model (the same weights; ``fork_settings`` may place it on another compute
-        unit) with a fresh tracker: the one :meth:`prestart` opened, else a new one."""
+        unit) with a fresh tracker: the one :meth:`prestart` opened, else a new one. It runs at the budget's L2 priority
+        (``l2_nice``, gamst/resources.py)."""
+        from ..resources import l2_started
         if self.spare is not None:
             spare, self.spare = self.spare, None
             return spare
         remote = await self._opener(self._fork_settings)
-        return type(self)(remote, joints=self.joints, tracker=self.tracker_name, batch=self.batch, opener=self._opener,
-                          fork_settings=self._fork_settings)
+        l2_started(remote, 'l2 pose')
+        return type(self)(remote, joints=self.joints, tracker='ocsort' if self.tracks is not None else self.tracker_name,
+                          batch=self.batch, opener=self._opener, fork_settings=self._fork_settings, tracks=self.tracks,
+                          crop_scale=self.crop_scale)
 
     async def prestart(self):
         """Open the next fork now (an L2 worker that starts later does not wait for its model to load)."""
@@ -386,10 +452,55 @@ class RTMWPosePlugin(PerceptionPlugin):
 
     async def process_batch(self, frames):
         """Consecutive frames -> one output each, in order (the tracker follows them one by one)."""
+        if self.tracks is not None:
+            return await self._upstream_batch(frames)
         found = await self.remote.infer_batch([frame.data for frame in frames], [frame.timestamp_ms for frame in frames])
         outputs = []
         for frame, poses in zip(frames, found):
             tracks = associate(poses, self.tracker, frame)
+            outputs.append(committed(frame, poses, tracks, self.name, self.version, self.tracker_name, self.joints))
+        return outputs
+
+    def ready_ms(self):
+        """The newest frame the upstream lane has written (its boxes are there), or None without one: this lane is behind
+        only by what it could already process (``Pipeline._lagging``)."""
+        return self.tracks.newest if self.tracks is not None else None
+
+    def _crop_box(self, entry):
+        """The crop of an upstream box: grown by ``UPSTREAM_BOX_SCALE`` about its centre, on every frame alike (a detected
+        box and one the tracker moved), as the detector's own path grew the box around the last keypoints between
+        detections (``track_box``), so a limb that moves out of the box stays in view. One scale for every frame: a crop
+        that changed size at each detection made the joints jump every 0.5 s (lesson 145). The same entry gives the same
+        crop in every lane."""
+        box = entry['box']
+        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        scale = getattr(self, 'crop_scale', UPSTREAM_BOX_SCALE)
+        half_w, half_h = (box[2] - box[0]) * scale / 2, (box[3] - box[1]) * scale / 2
+        return (max(0., cx - half_w), max(0., cy - half_h), min(1., cx + half_w), min(1., cy + half_h))
+
+    async def _upstream_batch(self, frames):
+        """The upstream lane's boxes of each frame (waited for) -> the pose of each box, with its track."""
+        entries = [await self.tracks.get(frame.timestamp_ms) or () for frame in frames]
+        found = await self.remote.infer_batch([frame.data for frame in frames], [frame.timestamp_ms for frame in frames],
+                                              boxes=[[self._crop_box(entry) for entry in items] for items in entries])
+        outputs = []
+        for frame, items, poses in zip(frames, entries, found):
+            if len(poses) != len(items):
+                raise ValueError(f'rtmw.pose answered {len(poses)} poses for {len(items)} boxes')
+            for pose, entry in zip(poses, items):
+                x0, y0, x1, y1 = (float(value) for value in entry['box'])     # the person's box, not the grown crop
+                pose['bbox'] = dict(x=x0, y=y0, width=x1 - x0, height=y1 - y0)
+                who, person = self.tracks.who(entry['track_id'], frame.timestamp_ms) if entry['track_id'] else (None, None)
+                pose.update(track_id=entry['track_id'], track_scope='run', association_quality='upstream'
+                            if entry['track_id'] else 'uncertain', upstream_detected=bool(entry.get('detected')))
+                if who is not None:
+                    pose['who'] = who
+                if person is not None:
+                    pose['person_id'] = person
+            tracks = [dict(track_id=pose['track_id'], bbox=pose['bbox'], timestamp_ms=frame.timestamp_ms, visible=True,
+                           identity_verified=False, speaker_association='unavailable',
+                           association_quality=pose['association_quality'])
+                      for pose in poses if pose.get('track_id') and pose.get('bbox')]
             outputs.append(committed(frame, poses, tracks, self.name, self.version, self.tracker_name, self.joints))
         return outputs
 

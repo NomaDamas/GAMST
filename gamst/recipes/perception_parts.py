@@ -583,15 +583,164 @@ async def _voice_channels(options, context):
     return dict(module=module, spec=module.spec)
 
 
+IDENTITY_SETTINGS = ('device', 'compute_units')
+
+
+def identity_device(config, options, context=None):
+    """(config, how its device was chosen) of an identity model (SCRFD, LVFace, PersonViT: ONNX). In this order: the
+    item's ``device`` / ``compute_units`` (``--set person_binding.device=cpu``: ``"set"``), the role's own config (the
+    profile: ``"profile"``), else this host (:func:`gamst.crew.setup.onnx_device`: CoreML on Apple silicon, CUDA with an
+    NVIDIA GPU, else the CPU: ``"auto: <host>"``). Same model, same weights: only where it runs changes."""
+    config = dict(config)
+    given = {key: options[key] for key in IDENTITY_SETTINGS if key in (options or {})}
+    if given:
+        config.update(given)
+        if 'device' not in given and 'device' not in config:      # CoreML units name CoreML
+            config['device'] = 'coreml'
+        return config, 'set'
+    if 'device' in config:
+        return config, 'profile'
+    from ..crew.setup import onnx_device
+    found = (context or {}).get('onnx_device') or onnx_device()
+    config['device'] = found['device']
+    if found.get('compute_units'):
+        config['compute_units'] = found['compute_units']
+    return config, 'auto: ' + found['host']
+
+
+async def _identity_embedder(role, entry, options, context):
+    """The identity model's worker on the device :func:`identity_device` picks; ``context["devices"][role]`` says
+    which (get_pipeline's notes, the report, the HUD). A device picked for the host that does not start (e.g. no
+    CUDA build of ONNX Runtime in the model's environment) falls back to the CPU, and says so; a device the owner or
+    the profile named does not."""
+    raw, python, profile = entry
+    config, chosen = identity_device(raw, options, context)
+    try:
+        worker = await _open('RemoteEmbedder', (config, python, profile))
+    except Exception as error:
+        if not chosen.startswith('auto') or config.get('device', 'cpu') == 'cpu':
+            raise
+        failed = config['device']
+        config = dict({key: value for key, value in config.items() if key not in IDENTITY_SETTINGS}, device='cpu')
+        worker = await _open('RemoteEmbedder', (config, python, profile))
+        chosen = f'{chosen}; {failed} did not start ({str(error).splitlines()[0][:160] if str(error) else type(error).__name__}): cpu'
+    device = config.get('device', 'cpu')
+    context.setdefault('devices', {})[role] = dict(
+        device=device, **({'compute_units': config.get('compute_units')} if device == 'coreml' else {}), chosen=chosen)
+    return worker
+
+
 async def face_embedder(options, context):
-    return await _open('RemoteEmbedder', _entry(options, context, 'face.embedding'))
+    return await _identity_embedder('vision.face_identity', _entry(options, context, 'face.embedding'), options, context)
 
 
 async def body_embedder(options, context):
-    """Optional: ``"body": {"python", "config"}`` of a SOLIDER-REID environment and checkpoint."""
+    """The whole-body appearance (person re-ID) model: the item's own ``"body": {"python", "config"}``, else the
+    ``vision.body_identity`` candidate setup installed; None (face only) with ``"body": "off"`` or when it is not set
+    up (the run says so: ``context["notes"]``)."""
     body = options.get('body')
-    return None if not body else await _open('RemoteEmbedder', (
-        dict(body['config']), body.get('python') or sys.executable, 'body.embedding'))
+    if body == 'off':
+        return None
+    if isinstance(body, dict):
+        return await _identity_embedder('vision.body_identity', (dict(body['config']), body.get('python') or sys.executable,
+                                                                 'body.embedding'), options, context)
+    try:
+        entry = context['installed'](dict(use='role', role='vision.body_identity',
+                                          candidate=options.get('body_candidate', 'personvit.vitb_msmt17')))
+    except SystemExit as error:
+        context.setdefault('notes', {})['body_identity'] = f'whole-body appearance is off: {error}'
+        return None
+    return await _identity_embedder('vision.body_identity', (dict(entry['config']), context.get('worker_python') or
+                                                             entry.get('python') or sys.executable, 'body.embedding'),
+                                    options, context)
+
+
+async def _person_binding(options, context):
+    """Who each track is (gamst/providers/person_binding.py): face + whole-body appearance against every enrolled person."""
+    from ..providers.person_binding import PersonBinding
+    face, body, references, arguments = await _identity_models(options, context)
+    module = PersonBinding(face, body, references=references, session=context.get('session'), **arguments)
+    return dict(module=module, spec=module.spec)
+
+
+async def _person_tracks(options, context):
+    """The upstream person-track lane (gamst/providers/person_tracks.py): the pose model's own person detector at a
+    cadence, a motion tracker on every frame and who each track is (face + whole-body appearance), once per input; the
+    pose lanes crop its boxes (``"tracks"`` of the pose item names it)."""
+    from ..providers.person_tracks import PersonTracks
+    pose = next((item for item in context['recipe']['modules'] if item.get('tracks') == options['name']), None)
+    if pose is None or pose['use'] != 'rtmw-pose':
+        raise SystemExit(f"{options['name']}: no RTMW pose item reads its tracks (\"tracks\": \"{options['name']}\")")
+    config, python, profile = _entry(pose, context, 'rtmw.pose')
+    for key in ('device', 'compute_units'):
+        if key in pose:
+            config[key] = pose[key]
+    config.update(detector_only=True, det_every_ms=0, max_poses=int(options.get('max_poses', pose.get('max_poses', 4))))
+    thread = None
+    if options.get('own_thread', True):      # its own event loop: its workers are opened there (gamst/lane_thread.py)
+        from ..lane_thread import LaneThread
+        thread = LaneThread(f"gamst-{options['name']}")
+
+    async def opened():
+        detector = await _open('RemoteRTMW', (config, python, profile))
+        try:
+            return (detector, *await _identity_models(options, context))
+        except BaseException:
+            await detector.close()
+            raise
+    try:
+        detector, face, body, references, arguments = await (thread.run(opened()) if thread else opened())
+    except BaseException:
+        if thread is not None:
+            thread.stop()
+        raise
+    for name in ('adaptive', 'wait_below_ms', 'slow_above_ms', 'detect_slow_above_ms', 'catch_up_lead_ms',
+                 'catch_up_cap_ms'):
+        if name in options:
+            arguments[name] = options[name]
+    arguments.setdefault('adaptive', context.get('timing') != 'post')
+    if 'catch_up_cap_ms' not in arguments and isinstance(options.get('catch_up'), dict):
+        arguments['catch_up_cap_ms'] = int(options['catch_up'].get('max_lookback_ms', 15000))
+    module = PersonTracks(face, body, detector=detector, det_every_ms=int(options.get('det_every_ms', 500)),
+                          max_poses=int(options.get('max_poses', 4)), references=references,
+                          session=context.get('session'), thread=thread, **arguments)
+    if getattr(face, 'face_input', 'aligned') != 'region':
+        context.setdefault('notes', {})['person_tracks'] = (
+            'the face model has no face detector (face_input aligned): faces are not found in person boxes; '
+            'set up the face identity with its detector (SCRFD)')
+    context.setdefault('track_tables', {})[options['name']] = module.table
+    return dict(module=module, spec=module.spec)
+
+
+async def _identity_models(options, context):
+    """(face, body, references, arguments) of a person-binding or person-tracks item."""
+    from ..providers.person_binding import appearance_defaults
+    arguments = {name: options[name] for name in ('face_threshold', 'face_reject', 'body_threshold', 'margin',
+                                                  'face_every_ms', 'body_every_ms', 'lost_ms') if name in options}
+    references = options.get('references') or [options.get('reference', 'person')]
+    given = any(name in (context.get('references') or {}) for name in references)
+    try:
+        face = await face_embedder(options, context)
+    except SystemExit as error:
+        if given:
+            raise
+        # nobody enrolled and no face model set up: it runs, binds nobody, and enroll_person says what to set up
+        context.setdefault('notes', {})['face_identity'] = f'no face model: {error}'
+        face = None
+    try:
+        body = await body_embedder(options, context)
+    except BaseException:
+        if face is not None:
+            await face.close()
+        raise
+    arguments = dict(appearance_defaults(body), **arguments)       # provisional, per re-ID model; the item's values win
+    for name in ('body_reject', 'confirm_every_ms', 'continue_ms', 'continue_iou', 'anonymous', 'scene_cuts',
+                 'appearance_across_cuts', 'scene_threshold', 'reject_after', 'reach_back', 'wait_for_scores', 'exclusive', 'concurrent_face'):
+        if name in options:
+            arguments[name] = options[name]
+    # a finished file (--timing post): each frame waits for its face and body scores, none is dropped (accuracy first)
+    arguments.setdefault('wait_for_scores', context.get('timing') == 'post')
+    return face, body, references, arguments
 
 
 async def _target_person(options, context):
@@ -640,12 +789,14 @@ async def _speaker_evidence(options, context):
 
 
 async def _sapiens2_pose(options, context):
+    """Sapiens2 pose over YOLOX in its own environment (opt-in: Sapiens2 License); joints on ``joints``."""
     from ..providers.sapiens2_pose import Sapiens2PosePlugin
-    entry = _entry(options, context, 'sapiens2.pose')
-    remote = await _open('RemotePose', entry)
-    return dict(module=Sapiens2PosePlugin(None, None, None, None, device=None, version=remote.model_id, remote=remote,
-                                          joints=options.get('joints'),
-                                          tracker=options.get('tracker', 'ocsort')))
+    config, python, profile = _entry(options, context, 'sapiens2.pose')
+    for key in ('device', 'dtype', 'det_device', 'compute_units', 'det_every_ms', 'max_poses', 'flip_test'):
+        if key in options:   # the item's own settings win
+            config[key] = options[key]
+    remote = await _open('RemotePose', (config, python, profile))
+    return dict(module=Sapiens2PosePlugin(remote, joints=options.get('joints'), tracker=options.get('tracker', 'ocsort')))
 
 
 async def _rtmw_pose(options, context):
@@ -655,12 +806,23 @@ async def _rtmw_pose(options, context):
     for key in ('device', 'compute_units', 'det_every_ms', 'max_poses', 'fixed_batches'):   # the item's settings win
         if key in options:
             config[key] = options[key]
+    device = config.get('device', 'cpu')
+    context.setdefault('devices', {})['vision.pose'] = dict(
+        device=device, **({'compute_units': config.get('compute_units', 'CPUAndGPU')} if device == 'coreml' else {}),
+        chosen='set' if 'device' in options else 'profile')
+
     async def opener(settings):
         return await _open('RemoteRTMW', (dict(config, **settings), python, profile))
+    tracks = None
+    if options.get('tracks'):       # the upstream person-track lane's boxes (built before this item)
+        tracks = (context.get('track_tables') or {}).get(options['tracks'])
+        if tracks is None:
+            raise SystemExit(f"{options['name']} reads the tracks of {options['tracks']!r}, which is not built before it")
     remote = await opener({})
     return dict(module=RTMWPosePlugin(remote, joints=options.get('joints'), tracker=options.get('tracker', 'ocsort'),
                                       batch=int(options.get('batch') or 1), opener=opener,
-                                      fork_settings=options.get('l2_settings')))
+                                      fork_settings=options.get('l2_settings'), tracks=tracks,
+                                      crop_scale=options.get('crop_scale')))
 
 
 TRANSCRIPTS = ('speech.transcript_words', 'speech.transcript_update')    # signal names of utterances
@@ -735,17 +897,65 @@ class SegmentModule(WorkerModule):
         result['events'] = result['events'][-32:]
         return result
 
+    def candidates(self, subject_id, since_ms, end_ms):
+        """Records that may have caused a state change: events of the recipe's records (movements, words, person
+        bindings) and utterances, current revisions only, that end in the interval (:mod:`gamst.state_chain`)."""
+        store = self.human.store
+        replaced = store.superseded(subject_id)
+        found = []
+
+        def current(**arguments):
+            return [record for record in store.query(subject_id, start=max(0, since_ms - 30_000), end=end_ms + 30_000,
+                                                     kind='observation.signal', registered_only=True, **arguments)
+                    if record['id'] not in replaced]
+
+        for capability in self.capabilities:
+            for record in current(limit=256, capability_id=capability):
+                value = record['observation']['value']
+                for event in (value.get('events') or ()) if isinstance(value, dict) else ():
+                    if isinstance(event, dict) and event.get('event') != 'event.revision':
+                        first, last = (event.get(key) if type(event.get(key)) is int else record['timestamp_ms']
+                                       for key in ('start_ms', 'end_ms'))
+                        found.append(dict(record_id=record['id'], capability=capability, start_ms=first, end_ms=last,
+                                          event=str(event.get('event', event.get('type')))[:100],
+                                          **{key: str(event[key])[:100] for key in ('label', 'term', 'who', 'track_id',
+                                                                                    'state') if event.get(key) is not None}))
+        from ..revisions import record_span
+        for record in current(limit=64, any_of=list(TRANSCRIPTS)):
+            value, span = record['observation']['value'], record_span(record)
+            if isinstance(value, dict) and value.get('text') and span:
+                found.append(dict(record_id=record['id'], capability=record['observation'].get('name', 'transcript'),
+                                  event='utterance', start_ms=span[0], end_ms=span[1], text=str(value['text'])[:200]))
+        return found
+
+    def _attributed(self, subject_id, value):
+        """The chain of a state with its causes read from the Store (also what was not given to the model)."""
+        from ..state_chain import attributed, is_change
+        chain, window = value.get('chain'), value.get('window') or {}
+        if self.human is None or not isinstance(chain, dict) or not is_change(chain.get('changed')) \
+                or type(window.get('end_ms')) is not int:
+            return value
+        since = chain.get('since_ms') if chain.get('previous_state_id') else None
+        causes = attributed(self.candidates(subject_id, chain.get('since_ms') or window['start_ms'],
+                                            window['end_ms']), since, window['end_ms'], start_ms=window.get('start_ms'))
+        return dict(value, chain=dict(chain, caused_by=causes, attribution='interval' if causes else 'none'))
+
     async def process(self, frame):
         if self.pending_since_ms is None:
             self.pending_since_ms = frame.timestamp_ms
         value = await self._ask(self.worker, frame, self.evidence(frame) if self.declared else None)
         if value is not None:
             self.pending_since_ms = None
+            value = self._attributed(frame.subject_id, value)
+        self.subject_id = frame.subject_id
         return value
 
     async def finish(self):
         self.pending_since_ms = None
-        return await self.worker.finish()
+        value = await self.worker.finish()
+        if isinstance(value, dict) and getattr(self, 'subject_id', None):
+            value = self._attributed(self.subject_id, value)
+        return value
 
     async def reset(self):
         self.pending_since_ms = None
@@ -897,7 +1107,7 @@ async def _yolo26_pose(options, context):
             config[key] = options[key]
 
     async def opener(settings):
-        return await _open('RemoteRTMW', (dict(config, **settings), python, profile))
+        return await _open('RemoteUltralyticsPose', (dict(config, **settings), python, profile))
     remote = await opener({})
     return dict(module=RTMWPosePlugin(remote, joints=options.get('joints'), tracker=options.get('tracker', 'ocsort'),
                                       batch=int(options.get('batch') or 1), opener=opener))
@@ -999,6 +1209,10 @@ def parts(Part):
         'coincidence': Part('module', build=_coincidence),
         'voice-channels': Part('module', build=_voice_channels),
         'target-person': Part('module', role='vision.face_identity', candidate='lvface.b', build=_target_person),
+        'person-binding': Part('module', role='vision.face_identity', candidate='lvface.b', build=_person_binding,
+                               extra_roles=(('body_candidate', 'vision.body_identity', 'personvit.vitb_msmt17'),)),
+        'person-tracks': Part('module', role='vision.face_identity', candidate='lvface.b', build=_person_tracks,
+                              extra_roles=(('body_candidate', 'vision.body_identity', 'personvit.vitb_msmt17'),)),
         'sapiens2-pose': Part('module', role='vision.pose', candidate='sapiens2.1b', build=_sapiens2_pose),
         'rtmw-pose': Part('module', role='vision.pose', candidate='rtmw.l_384x288', build=_rtmw_pose),
         'active-speaker': Part('module', role='vision.active_speaker', candidate='lightasd.ava', build=_active_speaker),

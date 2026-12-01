@@ -7,7 +7,11 @@ hosts that own capture themselves keep using ``Gamst.push_video`` / ``push_audio
 
 A source may say more: ``live`` (default True; a recorded source waits for the modules, a live one
 cannot), ``missed`` (how many frames or chunks it lost so far; the Pipeline turns an increase into a gap
-before the next frame) and ``status()``.
+before the next frame), ``status()`` and ``describe()``: what it is and where its first frame was in it (``source``,
+``name``, ``fps``, ``frames_in_source``, ``position_ms``; the Pipeline commits it with the first frame,
+:data:`gamst.pipeline.INPUTS`). A seekable recording also has ``position_of(timestamp_ms)`` (where a frame it just gave
+is in the file) and ``rereader()`` (:class:`FileFrames`): a realtime backlog keeps only that position and reads the
+frame again when a lane reaches it (:mod:`gamst.providers.video_memory`), instead of storing decoded frames.
 
 ``IPhone240Input`` is the GAMST 240 iPhone app (live over TCP, or a ``raw.gmst`` replayed): its
 frames carry the phone's Start/Stop marks and it takes phone commands, so a view can drive it.
@@ -180,6 +184,10 @@ class CameraInput:
         finally:
             self.close()
 
+    def describe(self):
+        """A live camera: no place in a recording (``position_ms`` None)."""
+        return dict(source='camera', name=f'camera {self.index}', live=True, position_ms=None)
+
     def slow_hint(self):
         return f"{'a smaller ' if self.max_side else ''}--camera-max-side PX shrinks camera frames as they are read" + (
             f' (now {self.max_side})' if self.max_side else '')
@@ -211,7 +219,20 @@ class VideoFileInput:
         self.path, self.capture_fps, self.max_frames = str(path), capture_fps, max_frames
         self.start_s, self.end_s, self.origin_ms = float(start_s), end_s, None
         self.clock, self.at_s = clock, float(at_s)
-        self._cap = None
+        self._cap, self._read = None, {}
+        self._positions = collections.OrderedDict()      # timestamp_ms -> frame index, of the frames given lately
+
+    def position_of(self, timestamp_ms):
+        """The frame index in the file of a frame this input gave lately (None: not one of them)."""
+        return self._positions.get(timestamp_ms)
+
+    def rereader(self):
+        """Another reader of the same file that gives a frame by its index (:class:`FileFrames`)."""
+        return FileFrames(self.path)
+
+    def describe(self):
+        """The file, its rate and frame count (as the container says) and where the first frame read is in it."""
+        return dict(source='video_file', name=Path(self.path).name, live=False, **self._read)
 
     def fps(self):
         import cv2
@@ -242,6 +263,7 @@ class VideoFileInput:
         total = self._cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
         base = self.origin_ms = _now_ms() - round(1000 * total / fps) - 1000 if self.clock is None else \
             self.clock.base_ms + round(1000 * self.at_s)
+        self._read = dict(fps=round(float(fps), 3), frames_in_source=int(total) if total > 0 else None, position_ms=None)
         position = first = round(self.start_s * fps)
         if first and not (self._cap.set(cv2.CAP_PROP_POS_FRAMES, first)
                           and round(self._cap.get(cv2.CAP_PROP_POS_FRAMES)) == first):
@@ -260,6 +282,11 @@ class VideoFileInput:
                 break
             stamp = base + round(offset)
             stamp = stamp if last is None or stamp > last else last + 1
+            if last is None:
+                self._read['position_ms'] = stamp - base
+            self._positions[stamp] = position
+            while len(self._positions) > POSITIONS:
+                self._positions.popitem(last=False)
             last, position = stamp, position + 1
             yield InputFrame(frame, 'video', stamp)
 
@@ -267,6 +294,124 @@ class VideoFileInput:
         if self._cap is not None:
             self._cap.release()
             self._cap = None
+
+
+POSITIONS = 4096      # frames whose file position a VideoFileInput still knows (the Pipeline asks for each as it comes)
+SEEK_AFTER = 90       # a reader this many frames or more behind the wanted one seeks instead of decoding up to it
+CURSORS = 3           # readers of one file kept open (the live lane and L2 chains each read in order)
+
+
+class FileFrames:
+    """Frames of a video file by index, decoded again with the same reader as :class:`VideoFileInput` (OpenCV), so a
+    frame is the same array it was the first time (the caller checks: :class:`gamst.providers.video_memory.VideoMemory`
+    keeps a CRC of each and reads again from the file's start on a mismatch). A few readers stay open, each where it
+    last read: reading forward in order decodes each frame once; a far or backward index seeks (to the key frame
+    before it, then decodes forward). Thread-safe (one read at a time)."""
+
+    def __init__(self, path, *, cursors=CURSORS, seek_after=SEEK_AFTER):
+        self.path, self.cursors, self.seek_after = str(path), max(1, int(cursors)), int(seek_after)
+        self._readers = []      # [capture, next index, last used]
+        self._lock = threading.Lock()
+        self._used = 0
+        self.reads = self.seeks = self.decoded = self.restarts = 0
+
+    def _open(self):
+        import cv2
+        cap = cv2.VideoCapture(self.path)
+        if not cap.isOpened():
+            raise RuntimeError(f'cannot open video {self.path}')
+        return cap
+
+    def _reader(self, index):
+        """The open reader closest before ``index`` (within ``seek_after``), else the one used least lately, moved."""
+        import cv2
+        near = [item for item in self._readers if 0 <= index - item[1] < self.seek_after]
+        if near:
+            return min(near, key=lambda item: index - item[1])
+        if len(self._readers) < self.cursors:
+            self._readers.append([self._open(), 0, 0])
+            item = self._readers[-1]
+        else:
+            item = min(self._readers, key=lambda item: item[2])
+        if item[1] != index:
+            cap = item[0]
+            if not (cap.set(cv2.CAP_PROP_POS_FRAMES, index) and round(cap.get(cv2.CAP_PROP_POS_FRAMES)) == index):
+                cap.release()           # this container cannot seek: decode from its start
+                item[0], item[1] = self._open(), 0
+            else:
+                item[1] = index
+            self.seeks += 1
+        return item
+
+    def read(self, index, *, fresh=False):
+        """The frame at ``index`` (None past the end). ``fresh``: decoded from the file's start by a new reader."""
+        index = int(index)
+        with self._lock:
+            self.reads += 1
+            self._used += 1
+            if fresh:
+                self.restarts += 1
+                item = [self._open(), 0, self._used]
+                try:
+                    return self._decode(item, index)
+                finally:
+                    item[0].release()
+            item = self._reader(index)
+            item[2] = self._used
+            return self._decode(item, index)
+
+    def _decode(self, item, index):
+        cap = item[0]
+        while item[1] < index:
+            if not cap.grab():
+                return None
+            item[1] += 1
+            self.decoded += 1
+        ok, frame = cap.read()
+        if not ok:
+            return None
+        item[1] += 1
+        self.decoded += 1
+        return frame
+
+    def status(self):
+        return dict(reads=self.reads, seeks=self.seeks, decoded=self.decoded, restarts=self.restarts,
+                    open=len(self._readers))
+
+    def close(self):
+        with self._lock:
+            for item in self._readers:
+                item[0].release()
+            self._readers = []
+
+
+class ImageFilesInput:
+    """Still images (photos) as video frames, one per ``step_ms``, in the order given; an unreadable file is refused."""
+    modality = 'video'
+    live = False
+
+    def __init__(self, paths, *, step_ms=1000):
+        self.paths, self.step_ms, self.origin_ms = [str(path) for path in paths], int(step_ms), None
+        if not self.paths:
+            raise ValueError('no image to read')
+
+    def fps(self):
+        return 1000. / self.step_ms
+
+    def duration_s(self):
+        return len(self.paths) * self.step_ms / 1000
+
+    async def frames(self):
+        import cv2
+        base = self.origin_ms = _now_ms() - len(self.paths) * self.step_ms - 1000
+        for index, path in enumerate(self.paths):
+            image = cv2.imread(path, cv2.IMREAD_COLOR)
+            if image is None:
+                raise RuntimeError(f'cannot read image {path}')
+            yield InputFrame(image, 'video', base + index * self.step_ms)
+
+    def close(self):
+        pass
 
 
 # ---------------------------------------------------------------- GAMST 240 (iPhone high-fps app) wire format
@@ -658,6 +803,11 @@ class AudioFileInput:
         self.path, self.chunk_ms = str(path), int(chunk_ms)
         self.start_s, self.end_s, self.origin_ms = float(start_s), end_s, None
         self.clock, self.at_s = clock, float(at_s)
+        self._read = {}
+
+    def describe(self):
+        """The file, its sample rate and where the first chunk's time (its last sample) is in it."""
+        return dict(source='audio_file', name=Path(self.path).name, live=False, **self._read)
 
     def duration_s(self):
         import wave
@@ -675,6 +825,7 @@ class AudioFileInput:
             chunk = max(1, rate * self.chunk_ms // 1000)
             base = self.origin_ms = _now_ms() - round(1000 * total / rate) - 1000 if self.clock is None else \
                 self.clock.base_ms + round(1000 * self.at_s)
+            self._read = dict(sample_rate=rate, position_ms=None)
             done = 0
             while True:
                 raw = source.readframes(chunk)
@@ -688,6 +839,8 @@ class AudioFileInput:
                 done += len(samples)
                 if len(kept):
                     # The frame's time is the capture time of its last sample, like push_audio.
+                    if self._read['position_ms'] is None:
+                        self._read['position_ms'] = round(1000 * (begin + len(kept)) / rate)
                     yield InputFrame(kept, 'audio', base + round(1000 * (begin + len(kept)) / rate), sample_rate=rate)
                 await asyncio.sleep(0)
 
@@ -781,6 +934,11 @@ class SoundTrackInput:
         self.path, self.sample_rate, self.chunk_ms = str(path), int(sample_rate), int(chunk_ms)
         self.start_s, self.end_s, self.origin_ms = float(start_s), end_s, None
         self.clock, self.at_s, self._process = clock, float(at_s), None
+        self._read = {}
+
+    def describe(self):
+        """The media file, the sample rate and where the first chunk's time is, from the track's first sample."""
+        return dict(source='sound_track', name=Path(self.path).name, live=False, **self._read)
 
     def command(self):
         return [_media_tool('ffmpeg'), '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-i', _media_url(self.path),
@@ -810,6 +968,7 @@ class SoundTrackInput:
         errors = asyncio.create_task(drain())
         try:
             base = self.origin_ms = clock.base_ms + round(1000 * self.at_s)
+            self._read = dict(sample_rate=rate, position_ms=None)
             done, more = 0, True
             while more:
                 try:
@@ -821,6 +980,8 @@ class SoundTrackInput:
                 kept, begin = _part(self.start_s, self.end_s, done, samples, rate)
                 done += len(samples)
                 if len(kept):
+                    if self._read['position_ms'] is None:
+                        self._read['position_ms'] = round(1000 * (begin + len(kept)) / rate)
                     yield InputFrame(kept, 'audio', base + round(1000 * (begin + len(kept)) / rate), sample_rate=rate)
                 if self.end_s is not None and done >= self.end_s * rate:
                     return
@@ -1098,8 +1259,24 @@ class PacedInput:
     def missed(self):
         return getattr(self.source, 'missed', 0)
 
+    def describe(self):
+        """The recording's own description; given as live, at the recording's pace."""
+        describe = getattr(self.source, 'describe', None)
+        return dict(describe() if callable(describe) else {}, live=True, paced=True)
+
+    def position_of(self, timestamp_ms):
+        """Where a frame it gave (by its paced time) is in the recording, when the recording can say."""
+        position_of = getattr(self.source, 'position_of', None)
+        recorded = getattr(self, '_recorded', {}).get(timestamp_ms)
+        return None if recorded is None or not callable(position_of) else position_of(recorded)
+
+    def rereader(self):
+        rereader = getattr(self.source, 'rereader', None)
+        return rereader() if callable(rereader) else None
+
     async def frames(self):
         from dataclasses import replace
+        self._recorded = collections.OrderedDict()       # paced time -> the recording's own, of the frames given lately
         async for frame in self.source.frames():
             if 'recorded_ms' not in self.pace:
                 self.pace.update(recorded_ms=frame.timestamp_ms, wall_ms=_now_ms())
@@ -1107,6 +1284,9 @@ class PacedInput:
             wait = due - _now_ms()
             if wait > 0:
                 await asyncio.sleep(wait / 1000)
+            self._recorded[due] = frame.timestamp_ms
+            while len(self._recorded) > POSITIONS:
+                self._recorded.popitem(last=False)
             yield replace(frame, timestamp_ms=due)
 
     def close(self):

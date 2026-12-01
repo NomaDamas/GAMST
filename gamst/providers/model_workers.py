@@ -11,8 +11,8 @@ never as fields of a value; only the module's scores and counts become context.
 profile                    worker (real model)                                  client (this process)
 =========================  ==================================================  ====================
 ``speaker.embedding``      sherpa-onnx CAM++ / WeSpeaker w2v-BERT               ``RemoteEmbedder``
-``face.embedding``         LVFace ONNX                                          ``RemoteEmbedder``
-``body.embedding``         SOLIDER-REID                                         ``RemoteEmbedder``
+``face.embedding``         LVFace ONNX (optionally SCRFD first: face_detect.py) ``RemoteEmbedder``
+``body.embedding``         person re-ID ONNX (PersonViT, OSNet-AIN)             ``RemoteEmbedder``
 ``target_speech.local``    WeSep / USEF-TFGridNet / SAM-Audio spans             ``RemoteExtractor``
 ``pixit.sources``          pyannote PixIT (diarization + separation)            ``RemoteSeparator``
 ``sepformer.sources``      SpeechBrain SepFormer (two sources)                  ``RemoteSeparator``
@@ -22,9 +22,9 @@ profile                    worker (real model)                                  
 ``hosted.asr.words``       a hosted ASR API's phrases (audio leaves the device) ``RemoteWhisper``
 ``streaming.asr.words``     a local streaming recogniser (sherpa-onnx, Voxtral)  ``RemoteStreamingWords``
 ``faster_whisper.align``    Whisper forced alignment of a given transcript       ``RemoteAligner``
-``sapiens2.pose``          Sapiens2 + DETR                                      ``RemotePose``
+``sapiens2.pose``          Sapiens2 + YOLOX (transformers port, opt-in licence) ``RemotePose``
 ``rtmw.pose``              RTMW whole-body + YOLOX (rtmlib ONNX)                ``RemoteRTMW``
-``ultralytics.pose``       YOLO26-pose, 17 COCO keypoints (ultralytics)         ``RemoteRTMW``
+``ultralytics.pose``       YOLO26-pose, 17 COCO keypoints (ultralytics)         ``RemoteUltralyticsPose``
 ``image.embedding``        SigLIP image embedding (player crops, team split)    ``RemoteEmbedder``
 =========================  ==================================================  ====================
 
@@ -48,7 +48,7 @@ EMBEDDING = (OutputField('usable', 'boolean'),)
 SOURCES = (OutputField('sources', 'integer'), OutputField('samples_returned', 'integer'))
 FIELDS = {
     'speaker.embedding': ('audio', EMBEDDING),
-    'face.embedding': ('video', EMBEDDING),
+    'face.embedding': ('video', (*EMBEDDING, OutputField('face_box', 'array', required=False))),
     'body.embedding': ('video', EMBEDDING),
     'target_speech.local': ('audio', (OutputField('samples_returned', 'integer'),)),
     'pixit.sources': ('audio', SOURCES),
@@ -59,12 +59,14 @@ FIELDS = {
     'hosted.asr.words': ('audio', (OutputField('transcripts', 'array'),)),
     'streaming.asr.words': ('audio', (OutputField('transcripts', 'array'),)),
     'faster_whisper.align': ('audio', (OutputField('items', 'array'),)),
-    'sapiens2.pose': ('video', (OutputField('poses', 'array'), OutputField('model', 'string'),
-                                OutputField('image_width', 'integer'), OutputField('image_height', 'integer'))),
+    'sapiens2.pose': ('video', (OutputField('poses', 'array'), OutputField('model', 'string'),     # as rtmw.pose
+                                OutputField('image_width', 'integer'), OutputField('image_height', 'integer'),
+                                OutputField('frames', 'integer', required=False))),
     'rtmw.pose': ('video', (OutputField('poses', 'array'), OutputField('model', 'string'),
                             OutputField('image_width', 'integer'), OutputField('image_height', 'integer'),
                             OutputField('frames', 'integer', required=False),
-                            OutputField('benchmark', 'object', required=False))),
+                            OutputField('benchmark', 'object', required=False),
+                            OutputField('boxes', 'array', required=False))),
     'ultralytics.pose': ('video', (OutputField('poses', 'array'), OutputField('model', 'string'),
                                    OutputField('image_width', 'integer'), OutputField('image_height', 'integer'),
                                    OutputField('frames', 'integer', required=False),
@@ -80,8 +82,9 @@ def model_id(profile, config):
     digest = config.get('sha256')
     if type(digest) is not str or re.fullmatch('[0-9a-f]{64}', digest) is None:
         raise ValueError(f'{profile} needs the sha256 of its weight file')
-    name = {'face.embedding': 'lvface', 'body.embedding': 'solider-reid', 'qwen3.forced_aligner': 'qwen3-forced-aligner',
-            'faster_whisper.words': 'faster-whisper', 'sapiens2.pose': 'sapiens2', 'rtmw.pose': 'rtmw', 'ultralytics.pose': 'yolo26-pose', 'image.embedding': 'siglip', 'qwen3.asr.words': 'qwen3-asr',
+    name = {'face.embedding': 'lvface', 'body.embedding': config.get('name', 'osnet-ain'), 'qwen3.forced_aligner': 'qwen3-forced-aligner',
+            'faster_whisper.words': 'faster-whisper', 'sapiens2.pose': 'sapiens2', 'rtmw.pose': 'rtmw', 'ultralytics.pose': 'yolo26-pose', 'image.embedding': 'siglip',
+            'qwen3.asr.words': 'qwen3-asr',
             'hosted.asr.words': 'hosted-asr', 'active_speaker.lightasd': 'lightasd', 'pixit.sources': 'pyannote-pixit',
             'sepformer.sources': 'sepformer', 'faster_whisper.align': 'whisper-align',
             'streaming.asr.words': config.get('backend')}.get(profile) or {
@@ -94,8 +97,9 @@ def capability(profile, config):
     modality, fields = FIELDS[profile]
     if profile == 'target_speech.local' and config.get('backend') == 'usef' and config.get('allow_noncommercial') is not True:
         raise PermissionError('USEF-TSE is CC BY-NC 4.0: set allow_noncommercial to opt in')
-    if profile == 'sapiens2.pose' and config.get('accept_license') is not True:
-        raise PermissionError('read the Sapiens2 License and set accept_license to opt in')
+    if profile == 'sapiens2.pose':
+        from .sapiens2_pose import check_config as check_sapiens2
+        check_sapiens2(config)
     if profile == 'rtmw.pose':
         from .rtmw_pose import check_config as check_rtmw
         check_rtmw(config)
@@ -134,15 +138,24 @@ def _numpy():
 
 
 class _Embedding(_Worker):
-    def __init__(self, embed):
-        self.embed = embed
+    def __init__(self, embed, *, picks=False, embed_found=None):
+        self.embed, self.picks, self.embed_found = embed, picks, embed_found
 
     def query(self, frame, request):
+        pick, box = (request or {}).get('pick'), None
         try:
-            values = self.embed(frame)
+            if self.picks and pick:       # which face of the region, and where it is (the lane checks whose it is)
+                found = self.embed_found(frame, pick)
+                values, box = found if found is not None else (None, None)
+            else:
+                values = self.embed(frame, pick) if self.picks else self.embed(frame)
         except ValueError:          # too short, silent or no face: no evidence, not a failure
             values = None
-        return dict(usable=values is not None), _numpy().asarray([] if values is None else values, dtype='<f4')
+        public = dict(usable=values is not None)
+        if box is not None:
+            height, width = frame.data.shape[:2]
+            public['face_box'] = [box[0] / width, box[1] / height, box[2] / width, box[3] / height]
+        return public, _numpy().asarray([] if values is None else values, dtype='<f4')
 
 
 def _speech(samples):
@@ -230,32 +243,19 @@ class _Whisper(_Worker):
         self.loop.close()
 
 
-class _Pose(_Worker):
-    def __init__(self, plugin):
-        self.plugin = plugin
-
-    def query(self, frame, request):
-        np, found = _numpy(), self.plugin.infer(frame.data)
-        height, width = frame.data.shape[:2]
-        joints = np.asarray([[[point['x'], point['y'], point['visibility']] for point in pose['landmarks']]
-                             for pose in found], dtype='<f4').reshape(len(found), 308, 3)
-        return dict(poses=[dict(bbox=pose['bbox']) for pose in found], model=self.plugin.version,
-                    image_width=int(width), image_height=int(height)), joints
-
-
 class _RTMW(_Worker):
-    """Consecutive frames -> boxes and joints. ``frame.data`` is one image, or ``request["frames"]`` images of one size
-    stacked by rows; ``request["timestamps_ms"]``: their capture times (for the detection interval). ``points``: the
-    keypoints per person (RTMW 133; YOLO26-pose 17 with the same calls)."""
+    """RTMW or Sapiens2 (top-down over YOLOX), or YOLO26-pose (17 points). Consecutive frames -> boxes and joints. ``frame.data`` is one image, or
+    ``request["frames"]`` images of one size stacked by rows; ``request["timestamps_ms"]``: their capture times (for the
+    detection interval)."""
 
-    def __init__(self, models, points=None):
-        self.models, self.points = models, points
+    def __init__(self, models):
+        self.models = models
 
     def query(self, frame, request):
-        from .rtmw_pose import MAX_FRAMES, POINTS as RTMW_POINTS
-        POINTS = self.points or RTMW_POINTS
+        from .rtmw_pose import MAX_FRAMES, POINTS, RAW_LIMIT
         np = _numpy()
-        request = request or {}
+        request, joint_count = request or {}, getattr(self.models, 'points', POINTS)   # Sapiens2: 308
+        width_ = 4 if joint_count == POINTS else 3     # RTMW also sends its raw score (rtmw.pose's optional column)
         if request.get('benchmark'):
             count = request.get('frames', 1)
             if type(count) is not int or not 1 <= count <= MAX_FRAMES or frame.data.shape[0] % count:
@@ -264,7 +264,14 @@ class _RTMW(_Worker):
             images = [frame.data[index * rows:(index + 1) * rows] for index in range(count)]
             measured = self.models.benchmark(images, detect=bool(request.get('detect')))
             return dict(poses=[], model=self.models.version, image_width=int(frame.data.shape[1]), image_height=rows,
-                        benchmark=measured), np.zeros((0, POINTS, 3), dtype='<f4')
+                        benchmark=measured), np.zeros((0, joint_count, width_), dtype='<f4')
+        if request.get('detect'):      # the person detector alone, one frame: normalized boxes (person_tracks)
+            height, width = frame.data.shape[:2]
+            boxes = [[max(0., box[0] / width), max(0., box[1] / height), min(1., box[2] / width), min(1., box[3] / height)]
+                     for box in self.models.detect(frame.data)]
+            return dict(poses=[], model=self.models.version, image_width=int(width), image_height=int(height),
+                        boxes=[box for box in boxes if box[2] > box[0] and box[3] > box[1]]), \
+                np.zeros((0, joint_count, width_), dtype='<f4')
         count = request.get('frames', 1)
         times = request.get('timestamps_ms') or [request.get('timestamp_ms')]
         if type(count) is not int or not 1 <= count <= MAX_FRAMES or len(times) != count \
@@ -273,18 +280,27 @@ class _RTMW(_Worker):
         rows = frame.data.shape[0] // count
         images = [frame.data[index * rows:(index + 1) * rows] for index in range(count)]
         height, width = rows, frame.data.shape[1]
+        given = request.get('boxes')
+        if given is not None:          # the upstream track lane's boxes (normalized) -> this image's pixels
+            if not isinstance(given, list) or len(given) != count:
+                raise ValueError('rtmw.pose: boxes is one list of boxes per frame')
+            given = [[[float(box[0]) * width, float(box[1]) * height, float(box[2]) * width, float(box[3]) * height]
+                      for box in frame_boxes] for frame_boxes in given]
         public, joints = [], []
-        for index, (boxes, keypoints, scores) in enumerate(self.models.infer_batch(images, times)):
+        for index, (boxes, keypoints, scores) in enumerate(
+                self.models.infer_batch(images, times) if given is None else self.models.infer_batch(images, times, given)):
             for box, points, values in zip(boxes, keypoints, scores):
-                rows_ = np.zeros((POINTS, 3), dtype='<f4')
+                rows_ = np.zeros((joint_count, width_), dtype='<f4')     # x, y, visibility[, raw_score]
                 rows_[:, 0], rows_[:, 1], rows_[:, 2] = points[:, 0] / width, points[:, 1] / height, np.clip(values, 0., 1.)
+                if width_ == 4:
+                    rows_[:, 3] = np.clip(values, -RAW_LIMIT, RAW_LIMIT)
                 joints.append(rows_)
                 box = [float(value) for value in box]
                 x0, y0 = max(0., box[0] / width), max(0., box[1] / height)
                 x1, y1 = min(1., box[2] / width), min(1., box[3] / height)
                 public.append(dict(in_batch=index, bbox=dict(x=x0, y=y0, width=x1 - x0, height=y1 - y0)
                                    if x1 > x0 and y1 > y0 else None))
-        joints = np.stack(joints) if joints else np.zeros((0, POINTS, 3), dtype='<f4')
+        joints = np.stack(joints) if joints else np.zeros((0, joint_count, width_), dtype='<f4')
         return dict(poses=public, model=self.models.version, image_width=int(width), image_height=int(height),
                     frames=count), joints
 
@@ -314,12 +330,18 @@ def load(profile, config):
         embedder = load_embedder(config.pop('backend'), config.pop('path'), **config)
         return _Embedding(lambda frame: embedder.embed(frame.data, frame.sample_rate))
     if profile == 'face.embedding':
+        if config.get('detector_path'):      # the face and its five points from a face detector (face_detect.py)
+            from .face_detect import DetectedFaceEmbedder
+            embedder = DetectedFaceEmbedder.from_local(config.pop('path'), **config)
+            # ``pick``: which face of the region is the track's (face_detect.PICKS; a box region: the upper part)
+            return _Embedding(lambda frame, pick=None: embedder.embed(frame.data, pick=pick), picks=True,
+                              embed_found=lambda frame, pick: embedder.embed_found(frame.data, pick))
         from .person_match import LVFaceEmbedder
         embedder = LVFaceEmbedder.from_local(config.pop('path'), **config)
         return _Embedding(lambda frame: embedder.embed(frame.data))
     if profile == 'body.embedding':
-        from .person_match import SOLIDERBodyEmbedder
-        embedder = SOLIDERBodyEmbedder.from_local(config.pop('source'), config.pop('checkpoint'), **config)
+        from .person_match import ReIDEmbedder
+        embedder = ReIDEmbedder.from_local(config.pop('path'), **config)
         return _Embedding(lambda frame: embedder.embed(frame.data))
     if profile == 'target_speech.local':
         from .target_speech import EXTRACTORS, SAMSpanBackend
@@ -375,15 +397,14 @@ def load(profile, config):
         from .rtmw_pose import RTMWModels
         return _RTMW(RTMWModels(**config))
     if profile == 'ultralytics.pose':
-        from .ultralytics_sports import POINTS, UltralyticsPoseModels
-        return _RTMW(UltralyticsPoseModels(config.pop('path'), config.pop('sha256'), **config), POINTS)
+        from .ultralytics_sports import UltralyticsPoseModels
+        return _RTMW(UltralyticsPoseModels(config.pop('path'), config.pop('sha256'), **config))
     if profile == 'image.embedding':
         from .siglip_embedding import SigLIPEmbedder
         embedder = SigLIPEmbedder.from_local(config.pop('path'), config.pop('sha256'), **config)
         return _Embedding(lambda frame: embedder.embed(frame.data))
-    from .sapiens2_pose import Sapiens2PosePlugin
-    config['pose_sha256'] = config.pop('sha256')
-    return _Pose(Sapiens2PosePlugin.from_local(**config))
+    from .sapiens2_pose import Sapiens2Models
+    return _RTMW(Sapiens2Models(**config))
 
 
 # ---------------------------------------------------------------- client side
@@ -391,16 +412,20 @@ def load(profile, config):
 class _Client:
     def __init__(self, worker, profile, config):
         self.worker, self.model_id = worker, model_id(profile, config) if 'sha256' in config else profile
-        self.profile = profile
+        # a face model with a detector is given the region around a head, else an aligned face (person_match.face_crop)
+        self.face_input = 'region' if profile == 'face.embedding' and config.get('detector_path') else 'aligned'
         self._sequence = 0
 
     @classmethod
     async def open(cls, python, profile, config, *, startup_timeout=600, inference_timeout=120):
         from ..private_payload import CONTRACTS
         from ..process_provider import ProcessProvider
+        from ..resources import worker_started
         worker = await ProcessProvider.open(python, profile, config, startup_timeout=startup_timeout,
                                             inference_timeout=inference_timeout, private=profile in CONTRACTS)
-        return cls(worker, profile, config)
+        client = cls(worker, profile, config)
+        worker_started(client, profile)      # the run's budget: its OS priority (gamst/resources.py)
+        return client
 
     def _frame(self, data, modality, *, sample_rate=None, timestamp_ms=0, sensor_id='input'):
         import numpy as np
@@ -413,9 +438,18 @@ class _Client:
 
 
 class RemoteEmbedder(_Client):
-    async def embed(self, data, sample_rate=None):
+    async def embed_found(self, data, pick):
+        """(embedding, face box normalized to the region) of the face ``pick`` chooses in a region, or None."""
+        result, private = await self.worker.query(self._frame(data, 'video'), {'pick': pick})
+        if not result['usable']:
+            return None
+        return private.take('embedding').tolist(), result.get('face_box')
+
+    async def embed(self, data, sample_rate=None, *, pick=None):
+        """``pick``: for a face model with a detector, which face of the region is the one (face_detect.PICKS)."""
         modality = 'audio' if sample_rate else 'video'
-        result, private = await self.worker.query(self._frame(data, modality, sample_rate=sample_rate))
+        frame = self._frame(data, modality, sample_rate=sample_rate)
+        result, private = await (self.worker.query(frame, {'pick': pick}) if pick else self.worker.query(frame))
         if not result['usable']:
             raise ValueError('too short, silent or unclear for the embedding model')
         return private.take('embedding').tolist()
@@ -531,23 +565,9 @@ class RemoteStreamingWords(RemoteWhisper):
         await super().reset()
 
 
-class RemotePose(_Client):
-    """Async stand-in for ``Sapiens2PosePlugin.infer``; tracking stays in this process."""
-
-    async def infer(self, image):
-        from ..crew.modules import bounded_image
-        from ..private_payload import CONTRACTS, landmarks
-        result, private = await self.worker.query(self._frame(bounded_image(image), 'video'))
-        columns = CONTRACTS['sapiens2.pose'].columns
-        return [dict(frame_pose_index=index, bbox=pose['bbox'], keypoint_set='goliath308', track_id=None,
-                     association_quality='unavailable', identity_verified=False, speaker_association='unavailable',
-                     image_width=result['image_width'], image_height=result['image_height'],
-                     landmarks=[dict(point, presence=1.) for point in landmarks(rows, columns)])
-                for index, (pose, rows) in enumerate(zip(result['poses'], private.take('joints')))]
-
-
 class RemoteRTMW(_Client):
     """Async stand-in for :class:`gamst.providers.rtmw_pose.RTMWModels`; tracking stays in this process."""
+    PROFILE, KEYPOINT_SET = 'rtmw.pose', 'coco_wholebody133'
 
     async def infer(self, image, timestamp_ms):
         return (await self.infer_batch([image], [timestamp_ms]))[0]
@@ -562,21 +582,35 @@ class RemoteRTMW(_Client):
             return replace(self._frame(images[0], 'video', timestamp_ms=timestamp_ms), data=tuple(images))
         return self._frame(np.concatenate(images), 'video', timestamp_ms=timestamp_ms)
 
-    async def infer_batch(self, images, timestamps_ms):
-        """Consecutive frames of one size -> one list of poses per frame (one worker call: the frames go stacked)."""
+    async def detect(self, image, timestamp_ms=0):
+        """The person detector alone (a ``detector_only`` worker, or any RTMW worker): normalized boxes
+        ``[(x0, y0, x1, y1)]`` of one frame, best first."""
+        import numpy as np
+        from ..crew.modules import bounded_image
+        image = np.ascontiguousarray(bounded_image(image))
+        result, private = await self.worker.query(self._frame(image, 'video', timestamp_ms=timestamp_ms), {'detect': True})
+        private.take('joints')
+        return [tuple(float(value) for value in box) for box in result.get('boxes') or ()]
+
+    async def infer_batch(self, images, timestamps_ms, boxes=None):
+        """Consecutive frames of one size -> one list of poses per frame (one worker call: the frames go stacked).
+        ``boxes``: one list of normalized ``(x0, y0, x1, y1)`` per frame, the crops (the upstream track lane's boxes;
+        the worker then neither detects nor tracks)."""
         import numpy as np
         from ..crew.modules import bounded_image
         from ..private_payload import CONTRACTS, landmarks
         images = [np.ascontiguousarray(bounded_image(image)) for image in images]
         frame = self._stacked(images, timestamps_ms[0])
-        result, private = await self.worker.query(
-            frame, {'frames': len(images), 'timestamps_ms': [int(ms) for ms in timestamps_ms]})
-        columns = CONTRACTS[getattr(self, 'profile', 'rtmw.pose')].columns
-        keypoint_set = 'coco17' if getattr(self, 'profile', None) == 'ultralytics.pose' else 'coco_wholebody133'
+        request = {'frames': len(images), 'timestamps_ms': [int(ms) for ms in timestamps_ms]}
+        if boxes is not None:
+            request['boxes'] = [[[round(float(value), 6) for value in box] for box in frame_boxes] for frame_boxes in boxes]
+        result, private = await self.worker.query(frame, request)
+        joints = private.take('joints')
+        columns = CONTRACTS[self.PROFILE].columns_for(joints.shape[2])    # raw_score when the worker sends it
         found = [[] for _ in images]
-        for pose, rows in zip(result['poses'], private.take('joints')):
+        for pose, rows in zip(result['poses'], joints):
             poses = found[pose.get('in_batch', 0)]
-            poses.append(dict(frame_pose_index=len(poses), bbox=pose['bbox'], keypoint_set=keypoint_set,
+            poses.append(dict(frame_pose_index=len(poses), bbox=pose['bbox'], keypoint_set=self.KEYPOINT_SET,
                               track_id=None, association_quality='unavailable', identity_verified=False,
                               speaker_association='unavailable', image_width=result['image_width'],
                               image_height=result['image_height'],
@@ -604,6 +638,16 @@ class RemoteRTMW(_Client):
 
     async def reset(self):
         await self.worker.reset()
+
+
+class RemotePose(RemoteRTMW):
+    """Async stand-in for :class:`gamst.providers.sapiens2_pose.Sapiens2Models` (same answer as RTMW, 308 points)."""
+    PROFILE, KEYPOINT_SET = 'sapiens2.pose', 'goliath308'
+
+
+class RemoteUltralyticsPose(RemoteRTMW):
+    """Async stand-in for :class:`gamst.providers.ultralytics_sports.UltralyticsPoseModels` (YOLO26-pose, 17 points)."""
+    PROFILE, KEYPOINT_SET = 'ultralytics.pose', 'coco17'
 
 
 class RemoteActiveSpeaker(_Client):

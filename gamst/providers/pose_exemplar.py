@@ -17,6 +17,16 @@ specified (a user-defined ``exemplar`` reference input), by examples or by a rul
   finds where the recent motion ends a close copy of an example; matches closer together than half the
   example's length are one event.
 - ``rule``: a declarative rule over channels and joint relations (:mod:`gamst.providers.movement_rule`).
+- ``rule+sequence`` / ``rule+hold``: a rule and examples together (owner decision 58): the text's rule is the skeleton,
+  the examples are compared as well. In count mode an occurrence needs both (the rule completes and an example copy
+  ends inside its span within ``enter``, closer than every negative); in search mode either one counts, and an
+  occurrence found by both is counted once. ``combine`` in the movement value (``all`` / ``any``) fixes it; else the
+  Pipeline's mode decides (``count``: all, ``search``: any). In count mode the copy may end up to
+  :data:`COMBINE_WAIT_MS` after the rule's last step (the event is then said that much later; its times stay the rule's).
+
+Every ``exemplar.matched`` event carries ``evidence``: ``rule`` (``satisfied``, ``steps_ms``: when each step was reached)
+and/or ``example`` (``index`` of the nearest positive, its ``distance`` with the ``enter`` it was held against, the
+closest negative's ``negative_distance``), and ``combine`` for both.
 
 A reference holds several positive and optional negative examples; the matching and the derivation of
 thresholds from them are in :mod:`gamst.providers.movement_match`.
@@ -50,6 +60,8 @@ ANGLES = (('left_elbow', 'left_shoulder', 'left_wrist'), ('right_elbow', 'right_
 CHANNELS = tuple(f'angle_{vertex}' for vertex, _, _ in ANGLES) + (
     'left_wrist_dx', 'left_wrist_dy', 'right_wrist_dx', 'right_wrist_dy', 'wrist_gap')
 CHANNELS_VERSION = 2
+RELEASE_MS = 100     # an ordered rule's first step let go this long, then held again, is a new repetition
+COMBINE_WAIT_MS = 300    # count mode with a rule and examples: how long after the rule's end an example copy may still end
 MEDIAPIPE_MIN_VISIBILITY = .5    # MediaPipe's own landmark gate (``mediapipe.tasks.python.vision.drawing_utils``)
 
 # The 21 points of one hand, in the order of COCO-WholeBody, MediaPipe Hands and OpenPose: the wrist, then each finger
@@ -83,7 +95,8 @@ def keypoint_reading(pose, mapping=MEDIAPIPE_BODY, min_visibility=MEDIAPIPE_MIN_
     """(mapping, min_visibility) to read this pose's joints with: its own ``keypoint_set`` decides when it names a
     known one (RTMW ``coco_wholebody133``, Sapiens2 ``goliath308``), so joints are never read by another model's
     indices; a pose without one (MediaPipe) is read with the given mapping. Each model's joints are gated by its own
-    score threshold (RTMW 0.3, rtmlib's; Sapiens2 0.3, its demo's; MediaPipe 0.5, its own), hands as the body.
+    score threshold (RTMW 0.3, rtmlib's; Sapiens2 0.3, its demo's; MediaPipe 0.5, its own), hands as the body, except
+    RTMW's hands, gated on their raw score (:func:`raw_score_gates`).
 
     ``hands``: the mapping also holds the 42 hand joints (:data:`HAND_JOINTS`) where the model has them; MediaPipe Pose
     has none (its 33 landmarks end the hand at the wrist and three finger points), so there they are unknown."""
@@ -103,6 +116,32 @@ def keypoint_reading(pose, mapping=MEDIAPIPE_BODY, min_visibility=MEDIAPIPE_MIN_
     return mapping, min_visibility
 
 
+def raw_score_gates(pose, mapping, minimum=None):
+    """{joint: least raw score} for the joints of ``mapping`` this pose's model gates on its raw keypoint score, or
+    None: RTMW's hand joints (:data:`gamst.providers.rtmw_pose.HAND_MIN_RAW_SCORE`). A landmark without
+    ``raw_score`` (a worker from before it was sent) keeps the ``visibility`` gate. ``minimum``: the least raw score
+    (None: ``HAND_MIN_RAW_SCORE``; False: no raw gate, hands by visibility as the body), as the ``hand_score_gate`` rule
+    refinement sets it (gamst/rules/refinements/hand_score_gate.py)."""
+    if minimum is False or not isinstance(pose, dict) or pose.get('keypoint_set') != 'coco_wholebody133':
+        return None
+    from .rtmw_pose import HAND_MIN_RAW_SCORE
+    least = HAND_MIN_RAW_SCORE if minimum is None else float(minimum)
+    gates = {name: least for name in mapping if name in COCO_WHOLEBODY_HANDS}
+    return gates or None
+
+
+def check_hand_gate(value):
+    """The least raw score of an RTMW hand joint as a module setting: None (the default), False (no raw gate) or a
+    finite number >= 0; else a ValueError."""
+    if value is None or value is False:
+        return value
+    if isinstance(value, str):
+        value = float(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f'hand_min_raw_score is a number >= 0, or false (no raw gate), not {value!r}')
+    return float(value)
+
+
 def joint_angle(a, vertex, b):
     """Angle at ``vertex`` in units of pi radians, None for a zero-length side."""
     ax, ay, bx, by = a[0] - vertex[0], a[1] - vertex[1], b[0] - vertex[0], b[1] - vertex[1]
@@ -113,13 +152,20 @@ def joint_angle(a, vertex, b):
     return math.acos(cosine) / math.pi
 
 
-def body_points(landmarks, mapping=MEDIAPIPE_BODY, *, min_visibility=.5, aspect=1.):
-    """{joint: (x, y)} of the visible mapped joints, x scaled so both axes have one unit."""
+def body_points(landmarks, mapping=MEDIAPIPE_BODY, *, min_visibility=.5, aspect=1., raw_gates=None):
+    """{joint: (x, y)} of the visible mapped joints, x scaled so both axes have one unit.
+
+    ``raw_gates`` (:func:`raw_score_gates`): joints read by their ``raw_score`` instead, where a landmark has one."""
     points = {}
     for name, index in mapping.items():
         if index < len(landmarks):
             point = landmarks[index]
-            if point.get('visibility', 1.) >= min_visibility:
+            gate = raw_gates.get(name) if raw_gates else None
+            if gate is not None and type(point.get('raw_score')) in (int, float):
+                visible = point['raw_score'] >= gate
+            else:
+                visible = point.get('visibility', 1.) >= min_visibility
+            if visible:
                 points[name] = (float(point['x']) * aspect, float(point['y']))
     return points
 
@@ -253,9 +299,13 @@ class ExemplarEvents:
 
     def __init__(self, *, reference='exemplar', mode=None, enter=.12, exit=.18, min_hold_ms=200,
                  refractory_ms=None, max_gap_ms=1000, modality='video', capability_id='temporal.exemplar_events',
-                 fixed_thresholds=False, mapping=MEDIAPIPE_BODY, min_visibility=.5, contract=None, speaker_bound=True):
+                 fixed_thresholds=False, mapping=MEDIAPIPE_BODY, min_visibility=.5, contract=None, speaker_bound=True,
+                 length_unit=None, hand_min_raw_score=None):
         """``contract``: what a sensor's channels are; a movement learned from others is refused.
-        ``speaker_bound=False``: the sound is not tied to an enrolled voice; every event says so."""
+        ``speaker_bound=False``: the sound is not tied to an enrolled voice; every event says so.
+        ``length_unit`` / ``hand_min_raw_score``: set by rule refinements (gamst/rules/refinements/): the unit of a
+        rule's lengths (:func:`gamst.providers.movement_rule.check_length_unit`) and the least raw score of a hand
+        joint (None: :data:`gamst.providers.rtmw_pose.HAND_MIN_RAW_SCORE`; False: no raw gate)."""
         if mode not in (None, 'hold', 'sequence'):
             raise ValueError("mode must be 'hold' or 'sequence'")
         if not 0 < enter <= exit:
@@ -268,7 +318,14 @@ class ExemplarEvents:
         self.mapping, self.min_visibility = mapping, min_visibility
         self.label, self.scorer, self.rule, self.info = reference, None, None, {}
         self.identity, self.from_ms, self._methods, self._next = {}, 0, [], []
-        self._defaults = dict(enter=enter, exit=exit)
+        self._parts, self.combine, self._host, self.rejected = None, None, None, 0
+        from .movement_rule import check_length_unit
+        self.length_unit = check_length_unit(length_unit)
+        self.hand_min_raw_score = check_hand_gate(hand_min_raw_score)
+        # every counter made from this one (per track, forks, the parts of rule + examples) keeps the refinements
+        self._defaults = dict(enter=enter, exit=exit, **({'length_unit': self.length_unit} if self.length_unit else {}),
+                              **({'hand_min_raw_score': self.hand_min_raw_score}
+                                 if self.hand_min_raw_score is not None else {}))
         self.spec = CapabilitySpec(
             capability_id, 'temporal.exemplar_events', modality, 'gamst.exemplar_events',
             '3', (OutputField('count', 'integer'), OutputField('status', 'string'),
@@ -287,6 +344,7 @@ class ExemplarEvents:
         reference = pipeline.references.get(self.reference_name)
         if reference is None or reference['kind'] != 'exemplar':
             raise ValueError(f'exemplar_events needs an exemplar reference named {self.reference_name!r}')
+        self._host = pipeline      # its counting mode decides how a rule and examples combine (unless the value says)
         self._adopt(self.prepare(reference), reference.get('from_ms', 0))
 
     # ------------------------------------------------------------------ another movement while a run goes on
@@ -298,6 +356,7 @@ class ExemplarEvents:
                            capability_id=self.spec.id, fixed_thresholds=self.fixed_thresholds, mapping=self.mapping,
                            min_visibility=self.min_visibility, contract=self.contract, speaker_bound=self.speaker_bound,
                            **self._defaults)
+        ready._host = self._host
         ready.set_exemplar(reference['value'])
         ready._reference = reference
         ready.label = reference['label']
@@ -324,9 +383,10 @@ class ExemplarEvents:
             self._next = [item for item in self._next if item[0] < from_ms] + [(from_ms, ready)]
 
     def _adopt(self, ready, from_ms):
-        for name in ('label', 'scorer', 'rule', 'mode', 'enter', 'exit', '_methods', 'identity', '_reference'):
-            setattr(self, name, getattr(ready, name) if ready is not None else None if name in ('scorer', 'rule', 'mode') else
-                    getattr(self, name))
+        for name in ('label', 'scorer', 'rule', 'mode', 'enter', 'exit', '_methods', 'identity', '_reference', '_parts',
+                     'combine'):
+            setattr(self, name, getattr(ready, name) if ready is not None else None if name in (
+                'scorer', 'rule', 'mode', '_parts', 'combine') else getattr(self, name))
         self.info, self.from_ms = dict(ready.info, removed=False) if ready is not None else dict(self.info, removed=True), from_ms
         person, joints = self._person, self._saw_joints
         self._clear()
@@ -350,12 +410,14 @@ class ExemplarEvents:
         """``{"positives": [...], ...}`` or ``{"rule": {...}}`` as saved by ``gamst recipe enroll``; or one bare
         example, ``{"channels", "mask"}`` (hold) or a list of them (sequence), as files before format 2 hold."""
         with self._lock:
-            self.scorer = self.rule = None
+            self.scorer = self.rule = self._parts = self.combine = None
             learned = value.get('channels') if isinstance(value, dict) and 'mask' not in value else None
             if isinstance(learned, str) and learned != self.contract and (self.contract or learned.startswith('sensor.')):
                 raise ValueError(f'the movement was specified on {learned}; this module reads {self.contract or "other channels"}')
-            if isinstance(value, dict) and 'rule' in value:
-                self.mode, self.rule = 'rule', RuleScorer(value['rule'])
+            if isinstance(value, dict) and 'rule' in value and value.get('positives'):
+                self._combined_parts(value)
+            elif isinstance(value, dict) and 'rule' in value:
+                self.mode, self.rule = 'rule', RuleScorer(value['rule'], self.length_unit)
                 self.enter, self.exit = 0., self.rule.margin
                 self._methods = ['rule']
             else:
@@ -379,12 +441,41 @@ class ExemplarEvents:
                 self._methods = [item.get('method', 'examples') for item in entries['positives']]
             saved = value if isinstance(value, dict) else {}
             self.identity = {'reference_id': saved['id']} if saved.get('id') else {}
+            examples = self._parts[1] if self._parts else self if self.rule is None else None
             self.info = dict(confirmed=bool(saved.get('confirmed', True)),
                              threshold_source='caller' if self.fixed_thresholds and self.rule is None else
                              saved.get('threshold_source', 'rule' if self.rule is not None else 'default'),
-                             positives=len(self._methods) if self.rule is None else 0,
-                             negatives=len(self.scorer.negatives) if self.rule is None else 0)
+                             positives=len(examples.scorer.positives) if examples else 0,
+                             negatives=len(examples.scorer.negatives) if examples else 0)
+            if self._parts:
+                self.info.update(combine=self.combine or 'by_mode', rule_source=saved.get('rule_source', 'text'))
             self._clear()
+
+    def _part(self):
+        return ExemplarEvents(reference=self.reference_name, min_hold_ms=self.min_hold_ms, refractory_ms=self.refractory_ms,
+                              max_gap_ms=self.max_gap_ms, modality=self.spec.modality, capability_id=self.spec.id,
+                              fixed_thresholds=self.fixed_thresholds, mapping=self.mapping,
+                              min_visibility=self.min_visibility, contract=self.contract,
+                              speaker_bound=self.speaker_bound, **self._defaults)
+
+    def _combined_parts(self, value):
+        """A rule and examples together: two counters of their own state, fed the same frames (:meth:`_combined`)."""
+        combine = value.get('combine')
+        if combine not in (None, 'all', 'any'):
+            raise ValueError("combine is 'all' (count: the rule and an example) or 'any' (search: either)")
+        rule, examples = self._part(), self._part()
+        ExemplarEvents.set_exemplar(rule, dict(rule=value['rule']))
+        mode = value.get('examples_mode') or str(value.get('mode', '')).split('+')[-1]
+        ExemplarEvents.set_exemplar(examples, dict({key: item for key, item in value.items() if key not in (
+            'rule', 'combine', 'id', 'who', 'rule_text', 'calibration')}, mode=mode))
+        if examples.mode != 'sequence' and examples.mode != 'hold':
+            raise ValueError('the examples of a rule are a hold or a sequence')
+        self._parts, self.combine, self.rule = (rule, examples), combine, rule.rule
+        self.mode = f'rule+{examples.mode}'
+        self.enter, self.exit = examples.enter, examples.exit
+        self._methods = ['rule+examples']
+        spans = [getattr(track, 'span_ms', None) or 0 for track in examples.scorer.positives]
+        self._keep_ms = 2 * max(spans, default=0) + 2000
 
     def status(self):
         return dict(self.info, **self.identity, from_ms=self.from_ms, scheduled=[item[0] for item in self._next],
@@ -397,12 +488,16 @@ class ExemplarEvents:
         self._count, self._inside, self._candidate_ms = 0, False, None
         self._started_ms = self._last_ms = self._last_match_ms = self._end_ms = None
         self._best = self._method = None
-        self._step = 0
+        self._step, self._released, self._again_ms, self._off_ms = 0, False, None, None
         self._person, self._saw_joints, self._channel_frames = None, False, 0
+        self._steps_ms, self._last_update, self._history, self._emitted, self._own = [], None, [], [], {}
+        self._pending = []
         if self.scorer is not None:
             self.scorer.reset()
         if getattr(self, 'rule', None) is not None:
             self.rule.reset()
+        for part in getattr(self, '_parts', None) or ():
+            part._clear()
 
     def reset(self):
         with self._lock:
@@ -443,8 +538,14 @@ class ExemplarEvents:
             channels, mask, index, aspect = best
             own, visibility = keypoint_reading(poses[index], self.mapping, self.min_visibility,
                                                hands=self.rule.needs_hands)
-            return channels, mask, body_points(poses[index]['landmarks'], own, min_visibility=visibility,
-                                               aspect=1. if aspect is None else aspect)
+            points = body_points(poses[index]['landmarks'], own, min_visibility=visibility,
+                                 aspect=1. if aspect is None else aspect,
+                                 raw_gates=raw_score_gates(poses[index], own, self.hand_min_raw_score))
+            box = poses[index].get('bbox')
+            if self.rule.length_unit is not None and isinstance(box, dict) and box.get('height'):
+                from .movement_rule import BOX_HEIGHT
+                points[BOX_HEIGHT] = float(box['height'])       # y is in image heights, as the joints'
+            return channels, mask, points
         value = frame.data if isinstance(frame.data, dict) else {}
         channels, mask = value.get('channels'), value.get('mask')
         if not isinstance(channels, list) or not isinstance(mask, list):
@@ -469,36 +570,135 @@ class ExemplarEvents:
             if found is None:
                 return said or None
             channels, mask, points = found
-            ts, events = frame.timestamp_ms, []
-            if self._last_ms is not None and ts - self._last_ms > self.max_gap_ms:
-                if self._inside:   # a gap ends a match; it does not undo counted ones
-                    events.append(self._ended(self._last_ms, cut='gap'))
-                count, person, joints = self._count, self._person, self._saw_joints
-                self._clear()
-                self._count, self._person, self._saw_joints = count, person, joints
-            self._last_ms = ts
-            if self.rule is not None:
-                current = self._rule(ts, channels, mask, points, events)
-            else:
-                current, index, start, rival = self.scorer.update(ts, (channels, mask), limit=self.exit)
-                (self._hold if self.mode == 'hold' else self._sequence)(ts, current, index, start, rival, events)
+            events, current = (self._combined if self._parts else self._advance)(frame.timestamp_ms, channels, mask, points)
             result = self._value(status='matching' if self._inside else 'watching', events=events,
                                  **({} if current is None else {'distance': round(current, 5)}))
             return [*said, result] if said else result
 
-    def finish(self):
-        """End of input: the match in progress ends at the last frame."""
-        with self._lock:
-            if not self._inside:
-                return None
-            events = [self._ended(self._last_ms, cut='end_of_input')]
-            return self._value(status='watching', events=events)
+    def _advance(self, ts, channels, mask, points):
+        """(events, distance or violation) of one frame's channels (and joints)."""
+        events = []
+        if self._last_ms is not None and ts - self._last_ms > self.max_gap_ms:
+            if self._inside:   # a gap ends a match; it does not undo counted ones
+                events.append(self._ended(self._last_ms, cut='gap'))
+            count, person, joints, rejected = self._count, self._person, self._saw_joints, self.rejected
+            self._clear()
+            self._count, self._person, self._saw_joints, self.rejected = count, person, joints, rejected
+        self._last_ms = ts
+        if self.rule is not None:
+            current = self._rule(ts, channels, mask, points, events)
+        else:
+            current, index, start, rival = self.scorer.update(ts, (channels, mask), limit=self.exit)
+            self._last_update = (ts, current, index, start, rival)
+            (self._hold if self.mode == 'hold' else self._sequence)(ts, current, index, start, rival, events)
+        return events, current
 
-    def _match(self, ts, start, current, index=None):
+    # ------------------------------------------------------------------ a rule and examples together
+
+    def combining(self):
+        """'all' (count mode: the rule and an example) or 'any' (search mode: either)."""
+        if self.combine:
+            return self.combine
+        return 'any' if getattr(self._host, 'mode', 'count') == 'search' else 'all'
+
+    def _nearest(self, start_ms, end_ms, until_ms=None):
+        """The closest example copy that ends inside [start_ms, until_ms or end_ms] and begins at most half the span before
+        ``start_ms``."""
+        earliest = start_ms - max(200, (end_ms - start_ms) // 2)
+        end_ms = end_ms if until_ms is None else until_ms
+        best = None
+        for ts, current, index, start, rival in self._history:
+            if start_ms <= ts <= end_ms and start is not None and start >= earliest and (best is None or current < best[1]):
+                best = (ts, current, index, start, rival)
+        if best is None:
+            return None
+        ts, current, index, start, rival = best
+        examples = self._parts[1]
+        return dict(index=index, distance=round(current, 5), enter=examples.enter, start_ms=start, end_ms=ts,
+                    negative_distance=None if rival is None else round(rival, 5),
+                    close=current <= examples.enter and (rival is None or current < rival))
+
+    def _covered(self, start_ms, end_ms):
+        """Whether an event counted here already covers at least half of this span (or of itself)."""
+        for start, end in self._emitted:
+            shared = min(end, end_ms) - max(start, start_ms)
+            if shared > 0 and 2 * shared >= min(end - start, end_ms - start_ms):
+                return True
+        return False
+
+    def _counted(self, start_ms, end_ms, distance, evidence):
+        self._count += 1
+        self._method = 'rule+examples'
+        self._emitted = [*self._emitted[-15:], (start_ms, end_ms)]
+        return self._event('exemplar.matched', start_ms=start_ms, end_ms=end_ms,
+                           **({} if distance is None else {'distance': distance}), evidence=evidence)
+
+    def _decide(self, ts, combine, final=False):
+        """The rule's matches that can be decided at ``ts``: in count mode once an example copy is close, or rejected
+        :data:`COMBINE_WAIT_MS` after the rule's end; in search mode at once."""
+        events, waiting = [], []
+        for item in self._pending:
+            until = item['end_ms'] + (COMBINE_WAIT_MS if combine == 'all' else 0)
+            nearest = self._nearest(item['start_ms'], item['end_ms'], min(ts, until))
+            close = bool(nearest and nearest['close'])
+            if combine == 'all' and not close and ts < until and not final:
+                waiting.append(item)
+                continue
+            evidence = dict(combine=combine, rule=dict(satisfied=True, steps_ms=item.get('steps_ms')), example=nearest)
+            if combine == 'all' and not close:
+                self.rejected += 1          # the rule alone: not a copy of any example
+            elif combine == 'all' or not self._covered(item['start_ms'], item['end_ms']):
+                events.append(self._counted(item['start_ms'], item['end_ms'],
+                                            None if nearest is None else nearest['distance'], evidence))
+        self._pending = waiting
+        return events
+
+    def _combined(self, ts, channels, mask, points):
+        rule, examples = self._parts
+        self._last_ms = ts
+        rule_events, violation = rule._advance(ts, channels, mask, points)
+        example_events, distance = examples._advance(ts, channels, mask, points)
+        update = examples._last_update
+        if update is not None and update[1] is not None:
+            self._history.append(update)
+        while self._history and ts - self._history[0][0] > self._keep_ms:
+            self._history.pop(0)
+        combine, events = self.combining(), []
+        self._pending += [item for item in rule_events if item['event'] == 'exemplar.matched']
+        events += self._decide(ts, combine)
+        if combine == 'any':
+            for item in example_events:
+                key = item.get('index')
+                if item['event'] == 'exemplar.matched' and not self._covered(item['start_ms'], item['end_ms']):
+                    evidence = dict(combine=combine, rule=dict(satisfied=False, step=rule._step),
+                                    example=dict(index=item.get('example'), distance=item['distance'],
+                                                 enter=examples.enter, start_ms=item['start_ms'], end_ms=item['end_ms']))
+                    events.append(self._counted(item['start_ms'], item['end_ms'], item['distance'], evidence))
+                    self._own[key] = self._count
+                elif item['event'] == 'exemplar.ended' and key in self._own:
+                    events.append(dict(item, index=self._own.pop(key), method='rule+examples'))
+        return events, distance if distance is not None else violation
+
+    def finish(self):
+        """End of input: the match in progress ends at the last frame (a rule's match waiting for its example is
+        decided with what was seen)."""
+        with self._lock:
+            events = self._decide(self._last_ms, self.combining(), final=True) if self._parts and self._pending else []
+            if self._inside:
+                events.append(self._ended(self._last_ms, cut='end_of_input'))
+            return self._value(status='watching', events=events) if events else None
+
+    def _match(self, ts, start, current, index=None, rival=None):
         self._count += 1
         self._inside, self._started_ms, self._last_match_ms = True, start, ts
         self._best, self._end_ms, self._method = current, ts, self._methods[index or 0]
-        extra = {} if index is None else dict(example=index)
+        if self.rule is not None:
+            steps = [*self._steps_ms, ts][-len(self.rule.steps):] if len(self.rule.steps) > 1 else [start, ts]
+            extra = dict(steps_ms=steps, evidence=dict(rule=dict(satisfied=True, steps_ms=steps)))
+        else:
+            extra = dict(example=index, evidence=dict(example=dict(
+                index=index, distance=round(current, 5), enter=self.enter,
+                negative_distance=None if rival is None else round(rival, 5))))
         return self._event('exemplar.matched', start_ms=start, end_ms=ts, distance=round(current, 5), **extra)
 
     def _hold(self, ts, current, index, start, rival, events):
@@ -508,7 +708,7 @@ class ExemplarEvents:
             if current <= self.enter and (rival is None or current < rival):
                 self._candidate_ms = ts if self._candidate_ms is None else self._candidate_ms
                 if ts - self._candidate_ms >= self.min_hold_ms:
-                    events.append(self._match(ts, self._candidate_ms, current, index))
+                    events.append(self._match(ts, self._candidate_ms, current, index, rival))
             else:
                 self._candidate_ms = None
             return
@@ -525,13 +725,34 @@ class ExemplarEvents:
             if self._last_match_ms is None or ts - self._last_match_ms >= refractory:
                 if self._inside:
                     events.append(self._ended(self._end_ms))
-                events.append(self._match(ts, start, current, index))
+                events.append(self._match(ts, start, current, index, rival))
                 return
         if self._inside:
             if value < self._best:
                 self._best, self._end_ms = value, ts
             if value > self.exit:
                 events.append(self._ended(self._end_ms))
+
+    def _repeat(self, ts, channels, mask, points, steps):
+        """While a later step is awaited: the first step let go and was held again (for its ``hold_ms``) is a new
+        repetition, so the movement starts there and the wait for the next step starts over. Each repetition is its own
+        event from its own first step; a series is never one long event. Let go means: not held for ``RELEASE_MS``
+        (or the first step's ``hold_ms``, the longer), so one noisy frame is not a repetition."""
+        first = self.rule.violation(0, channels, mask, points)
+        if first is None or first > 0:
+            self._off_ms = ts if self._off_ms is None else self._off_ms
+            if ts - self._off_ms >= max(steps[0].get('hold_ms', 0), RELEASE_MS):
+                self._released = True       # let go for long enough: not one noisy frame
+            self._again_ms = None
+            return
+        self._off_ms = None
+        if not self._released:
+            return
+        self._again_ms = ts if self._again_ms is None else self._again_ms
+        if ts - self._again_ms >= steps[0].get('hold_ms', 0):
+            self._started_ms, self._end_ms, self._step = self._again_ms, ts, 1
+            self._steps_ms = [self._again_ms]
+            self._released, self._again_ms, self._candidate_ms = False, None, None
 
     def _rule(self, ts, channels, mask, points, events):
         steps = self.rule.steps
@@ -559,12 +780,17 @@ class ExemplarEvents:
         current = self.rule.violation(self._step, channels, mask, points)
         if current is None or current > 0:
             self._candidate_ms = None
+            if self._step:
+                self._repeat(ts, channels, mask, points, steps)
             return current
         self._candidate_ms = ts if self._candidate_ms is None else self._candidate_ms
         if ts - self._candidate_ms < steps[self._step].get('hold_ms', 0):
             return current
         if self._step == 0:
-            self._started_ms = self._candidate_ms
+            self._started_ms, self._released, self._again_ms, self._off_ms = self._candidate_ms, False, None, None
+            self._steps_ms = [self._candidate_ms]
+        elif self._step < len(steps) - 1:
+            self._steps_ms.append(self._candidate_ms)
         self._step, self._end_ms, self._candidate_ms = self._step + 1, ts, None
         if self._step == len(steps):
             events.append(self._match(ts, self._started_ms, current))

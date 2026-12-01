@@ -457,7 +457,7 @@ PS4_REV = "8feb7a1b3da1264659f155c42bfb40a5be88d730"
 PS4_PACKAGES = ("torch==2.8.0", "torchaudio==2.8.0", "numpy>=1.24,<2.3")
 PS4_MEASURED = {"ram": "measured: worker peak RSS on 1.5-8 s windows, docs/measurements/tse-2026-11-26.md", "vram": "CPU worker", "disk": "pinned file sizes"}
 PIXIT_PACKAGES = ("pyannote.audio==3.3.2", "asteroid==0.7.0", "pyannote.core==5.0.0", "pyannote.database==5.1.3", "pyannote.metrics==3.2.1", "pyannote.pipeline==3.0.1", "speechbrain==1.1.2", "huggingface-hub==0.36.0", "transformers==4.57.6", "torch==2.8.0", "torchaudio==2.8.0", "numpy<2.3", "setuptools<81", "matplotlib")
-SAPIENS2_LICENSE = "Sapiens2 License: forbids biometric processing and re-identification; owner must accept"
+SAPIENS2_LICENSE = "Sapiens2 License (code and weights): forbids biometric processing and surveillance, Meta may audit; owner must accept, GAMST never downloads it"
 
 
 def _lvface(size, sha, count, verification):
@@ -468,14 +468,36 @@ def _lvface(size, sha, count, verification):
         environment="lvface", config={})
 
 
-def _sapiens2(size, revision, sha, count):
+INSIGHTFACE_BUFFALO_L = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
+SCRFD_10G_KPS = _weight("det_10g.onnx", INSIGHTFACE_BUFFALO_L, "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
+                        16923827, "measured on the unpacked file (buffalo_l.zip sha256 80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f)")
+
+
+def _lvface_scrfd():
+    """LVFace-B with SCRFD-10GF (five landmarks) finding and aligning the face (gamst/providers/face_detect.py)."""
+    base = _lvface("B", "9d834ed8e927fd35b9123b2bf97c40aad05785b1f9ecfb1c4c1f6242d38d1382", 455533594, "")
     return _candidate(
-        "sapiens2." + size, "sapiens2.pose", ("transformers>=5.10.3", "torch>=2.7", "torchvision", "timm", "safetensors", "numpy>=1.24"),
-        ("cuda",), 16384, count // MIB, 2000, ESTIMATED, SAPIENS2_LICENSE,
-        "GAMST adapter written from the transformers port; no weights run; snapshot directories provisioned by hand",
-        (_weight(f"sapiens2_{size}_pose.safetensors", f"{HF}/facebook/sapiens2-pose-{size}/resolve/{revision}/sapiens2_{size}_pose.safetensors", sha, count, "publisher metadata"),
-         _weight("detr-resnet-101-dc5.safetensors", HF + "/facebook/detr-resnet-101-dc5/resolve/96317ca979e231bd960cb3cac31328e0165a3e94/model.safetensors", "707de69ca32dee6b518798a866219809eb3e76c190f70acda1c1f67c9f7de6c7", 242797616, "publisher metadata")),
-        environment="sapiens2", python="3.11", automatic=False, config={})
+        "lvface.b_scrfd", "face.embedding", base.packages, base.devices, 2560, 0, 450,
+        ESTIMATED, "LVFace: MIT (code and weights), Glint360K training-data terms require review; SCRFD: InsightFace code MIT, "
+        "pretrained models non-commercial research only (accepted: GAMST is not used commercially, owner 2026-11-27)",
+        "SCRFD-10GF-KPS WIDER FACE val 95.40 / 94.01 / 82.80 (InsightFace model zoo). GAMST: the owner's labelled clips, "
+        "docs/measurements/identity-recall-2026-11-28.md",
+        (*base.weights, SCRFD_10G_KPS), environment="lvface", automatic=False, config={})
+
+
+def _sapiens2(size, revision, sha, count):
+    # Top-down over the same YOLOX-m (HumanArt) person detector as RTMW; the weights directory also holds Meta's
+    # config.json and preprocessor_config.json from the same revision (the transformers port reads them).
+    return _candidate(
+        "sapiens2." + size, "sapiens2.pose", ("transformers==5.24.1", "torch==2.9.1", "torchvision==0.24.1", "safetensors", "numpy>=1.24,<2.3",
+                                              "rtmlib==0.0.16", "onnxruntime==1.32.0", "opencv-python>=4.8"),
+        ("cuda", "mps"), 16384, count // MIB, 2000, ESTIMATED, SAPIENS2_LICENSE,
+        "1B measured on the owner's shotgun clip (MPS): docs/measurements/testbed-2026-11-26.md; weights provisioned by hand"
+        if size == "1b" else "GAMST adapter for the 1B run here; this size not run; weights provisioned by hand",
+        (_weight("model.safetensors", f"{HF}/facebook/sapiens2-pose-{size}/resolve/{revision}/model.safetensors", sha, count,
+                 "downloaded" if size == "1b" else "publisher metadata"),
+         _weight("yolox_m_humanart.onnx", YOLOX_HUMANART_ZIP, "3dea6513388889f0fff4b77bf7a26013600321b9eb9ceb0e9a400a82572f5f23", 101400344, "measured on the unpacked file")),
+        environment="sapiens2", python="3.11", automatic=False, config={"device": "mps", "det_device": "coreml"})
 
 
 RTMW_ZIP = "https://download.openmmlab.com/mmpose/v1/projects/rtmw/onnx_sdk/rtmw-dw-x-l_simcc-cocktail14_270e-384x288_20231122.zip"
@@ -741,6 +763,7 @@ ROLES = {
     "vision.face_identity": Role("vision.face_identity", "Is this visible face the enrolled person (needs a consent record)", {
         "lvface.t": _lvface("T", "bf8da0e1e93c432d9a1d874a9ba0990f5859f970e8864b3990f2f33d11f9cdb3", 76653813, "Not run"),
         "lvface.b": _lvface("B", "9d834ed8e927fd35b9123b2bf97c40aad05785b1f9ecfb1c4c1f6242d38d1382", 455533594, "Not run; same adapter as lvface.t"),
+        "lvface.b_scrfd": _lvface_scrfd(),
     }, _defaults("lvface.b")),
     "vision.active_speaker": Role("vision.active_speaker", "Which visible face is speaking: lips that move with the sound (with vision.face and, for the enrolled person, vision.face_identity)", {
         "lightasd.ava": _light_asd("lightasd.ava", "pretrain_AVA_CVPR.model", "d44bc3ea7baa8e0946fa3921311714a630ed8b90a1928fab0dbe30d918909317",
@@ -751,9 +774,10 @@ ROLES = {
                                        "Upstream: 95.5 F1 on Columbia ASD. GAMST: same clip as lightasd.ava",
                                        automatic=False),
     }, _defaults("lightasd.ava"), ("vision.face",)),
-    "vision.body_identity": Role("vision.body_identity", "Short-horizon body match of the enrolled person (needs a consent record)", {
-        "solider.swin_b_msmt17": _candidate("solider.swin_b_msmt17", "body.embedding", ("torch>=2.2", "torchvision", "yacs", "opencv-python>=4.8,<5", "numpy>=1.24"), ("cuda",), 4096, 2048, 2000, ESTIMATED, "MIT (SOLIDER-REID), Apache-2.0 (SOLIDER); MSMT17 data terms require review", "Adapter written from source; not run. Checkpoint is on Google Drive only, no published digest", (_weight("transformer_120.pth", "https://drive.google.com/file/d/1Y-RFAYdT56vnMjwxH1Ym3DVhZzZuMQZs/view", None, 0, "size unknown"),), environment="solider", automatic=False, source={"url": "https://github.com/tinyvision/SOLIDER-REID", "revision": "8c08e1c3255e8e1e51e006bf189e52cc57b009ed"}, config={}),
-    }, _defaults("solider.swin_b_msmt17"), ("vision.pose",)),
+    "vision.body_identity": Role("vision.body_identity", "Whole-body appearance (person re-ID) of the enrolled person within one video (needs a consent record)", {
+        "personvit.vitb_msmt17": _candidate("personvit.vitb_msmt17", "body.embedding", ("onnxruntime>=1.18", "opencv-python>=4.8,<5", "numpy>=1.24"), ("cpu", "mps"), 1536, 0, 700, ESTIMATED, "NON-COMMERCIAL / RESEARCH: code Apache-2.0 (hustvl/PersonViT); weights: Hugging Face card says 'cc' without a variant; pretrained on LUPerson (non-commercial) and fine-tuned on MSMT17 (research terms). Accepted because GAMST is not used commercially (owner 2026-11-27)", "Published: MSMT17 mAP 80.8 / Rank-1 92.0 without re-ranking (official train_log.txt beside the checkpoint; arXiv 2408.05398 Table 2); Market-1501 95.0 / 97.6 (paper). Converted to ONNX by gamst.providers.personvit_export and run on Apple M2 Pro, 2026-11-27 (docs/measurements/person-identity-2026-11-27.md)", (_weight("transformer_120.pth", HF + "/lakeAGI/PersonViTReID/resolve/20bc52b77acb97e034fcb526b0fa109bb491306d/msmt.vitb.lup.256x128.wopt.csk.4-8.ar.375.n8.e0260/transformer_120.pth", "e1562c5787c6568472d66c59feb4787532d02550642b7355ecf50395e15483b4", 349329029, "publisher metadata; downloaded"), _weight("vit_pytorch.py", "https://raw.githubusercontent.com/hustvl/PersonViT/7dc5b37d09eb99fcf580e424e40509e7bc7d59a6/transreid_pytorch/model/backbones/vit_pytorch.py", "21435d31657a687be8ce52fceebd27329c15e57d20c4ebba0623e1586de0d3a4", 0, "pinned source bytes")), environment="lvface", automatic=False, config={"name": "personvit-b", "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5]}),
+        "osnet.ain_x1_0_msmt17": _candidate("osnet.ain_x1_0_msmt17", "body.embedding", ("onnxruntime>=1.18", "opencv-python>=4.8,<5", "numpy>=1.24"), ("cpu", "mps"), 512, 0, 40, ESTIMATED, "MIT (code: KaiyangZhou/deep-person-reid; weights: kaiyangzhou/osnet model card); trained on MSMT17 (research terms; GAMST not used commercially, owner 2026-11-27). Option: less accurate than the default", "Published: MSMT17 (combineall) -> Market-1501 R1 70.1 / mAP 43.3 (torchreid MODEL_ZOO, cross-domain). Converted to ONNX by gamst.providers.osnet_export and run on Apple M2 Pro, 2026-11-27 (docs/measurements/person-identity-2026-11-27.md)", (_weight("osnet_ain_x1_0_msmt17_256x128_amsgrad_ep50_lr0.0015_coslr_b64_fb10_softmax_labsmth_flip_jitter.pth", HF + "/kaiyangzhou/osnet/resolve/a5c5cc037c24235cda3b21085b93ad77c9616224/osnet_ain_x1_0_msmt17_256x128_amsgrad_ep50_lr0.0015_coslr_b64_fb10_softmax_labsmth_flip_jitter.pth", "8a07e8da38946f7cee37f4561617bf8b6d2fe8f3a4027852893ea092e46d919f", 17293009, "publisher metadata; downloaded"), _weight("osnet_ain.py", "https://raw.githubusercontent.com/KaiyangZhou/deep-person-reid/f8cd150fdf77e8d9e1ed143b7f308c2c609ded50/torchreid/models/osnet_ain.py", "a43b495866a4b1645cd134a30c3011592e8c6826ba4781955a135588cf46cd25", 0, "pinned source bytes")), environment="lvface", automatic=False, config={"name": "osnet-ain"}),
+    }, _defaults("personvit.vitb_msmt17"), ("vision.pose",)),
     "physio.rppg": Role("physio.rppg", "Camera pulse estimate; not a medical measurement", {
         "factorizephys": _candidate("factorizephys", "factorizephys.local", ("torch==2.8.0", "numpy>=1.24", "opencv-python>=4.8,<5", "scipy>=1.10"), ("cpu", "mps", "cuda"), 4096, 1104, 3500, {"ram": "estimated", "vram": "VERIFY.md measured 1104 MiB", "disk": "estimated"}, "rPPG-Toolbox Responsible-AI-License", "VERIFY.md: checkpoint/graph loaded; pulse output not confirmed", (_weight("UBFC-rPPG_FactorizePhys_FSAM_Res.pth", "https://github.com/ubicomplab/rPPG-Toolbox/raw/b7500b848f84ad7f86e277b4612563b69f4f88f9/final_model_release/UBFC-rPPG_FactorizePhys_FSAM_Res.pth", "03cb8590e0b1f0fe669534d9708520fed0b20e1fe28e1b57a56a2504b4a246f6", 100 * MIB),), environment="factorizephys", source={"url": "https://github.com/ubicomplab/rPPG-Toolbox.git", "revision": "b7500b848f84ad7f86e277b4612563b69f4f88f9"}),
     }, _defaults("factorizephys"), ("vision.face",)),

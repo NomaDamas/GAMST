@@ -1,0 +1,76 @@
+{
+ "version": 1,
+ "hardware": {
+  "accelerator": "cuda",
+  "arch": "x86_64",
+  "os": "linux",
+  "tier": "nvidia-l4"
+ },
+ "roles": {
+  "input.video": {
+   "config": {},
+   "model": "opencv",
+   "provider_profile": null,
+   "python": "@G@/venv/bin/python"
+  },
+  "vision.pose": {
+   "model": "rtmw.l_384x288",
+   "provider_profile": "rtmw.pose",
+   "python": "@G@/venv/bin/python",
+   "config": {
+    "path": "@G@/models/rtmw.l_384x288/end2end.onnx",
+    "sha256": "bd033156e5104c4f5d2edfe0453e02661e30a2f3da453ec93c8764d561b83054",
+    "det_path": "@G@/models/yolox.m_humanart/end2end.onnx",
+    "det_sha256": "3dea6513388889f0fff4b77bf7a26013600321b9eb9ceb0e9a400a82572f5f23",
+    "device": "cuda"
+   }
+  },
+  "vision.face_identity": {
+   "model": "lvface.b",
+   "provider_profile": "face.embedding",
+   "python": "@G@/venv/bin/python",
+   "config": {
+    "path": "@G@/models/lvface.b/LVFace-B_Glint360K.onnx",
+    "sha256": "9d834ed8e927fd35b9123b2bf97c40aad05785b1f9ecfb1c4c1f6242d38d1382",
+    "detector_path": "@G@/models/scrfd.10g_kps/det_10g.onnx",
+    "detector_sha256": "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
+    "device": "cuda"
+   }
+  },
+  "vision.body_identity": {
+   "model": "personvit.vitb_msmt17",
+   "provider_profile": "body.embedding",
+   "python": "@G@/venv/bin/python",
+   "config": {
+    "path": "@G@/models/personvit.vitb_msmt17/personvit_vitb_msmt17.onnx",
+    "sha256": "46810e4bd6d68bfb8cba9768f3330ae946e8e43c97f7b915b66a0eeeb68afb2a",
+    "name": "personvit-b",
+    "mean": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "std": [
+     0.5,
+     0.5,
+     0.5
+    ],
+    "device": "cuda"
+   }
+  }
+ },
+ "candidates": {
+  "rtmw.l_384x288": {
+   "model": "rtmw.l_384x288",
+   "provider_profile": "rtmw.pose",
+   "python": "@G@/venv/bin/python",
+   "config": {
+    "path": "@G@/models/rtmw.l_384x288/end2end.onnx",
+    "sha256": "bd033156e5104c4f5d2edfe0453e02661e30a2f3da453ec93c8764d561b83054",
+    "det_path": "@G@/models/yolox.m_humanart/end2end.onnx",
+    "det_sha256": "3dea6513388889f0fff4b77bf7a26013600321b9eb9ceb0e9a400a82572f5f23",
+    "device": "cuda"
+   }
+  }
+ }
+}

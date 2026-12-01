@@ -162,6 +162,24 @@ def detect_hardware():
     }
 
 
+ONNX_IDENTITY_PROFILES = ("face.embedding", "body.embedding")     # SCRFD + LVFace, PersonViT / OSNet (ONNX Runtime)
+
+
+def onnx_device(hardware=None):
+    """Where the ONNX identity models (SCRFD, LVFace, PersonViT) run on this host, the same weights everywhere:
+    ``{"device", "compute_units", "host"}``. Apple silicon: CoreML on the GPU (``CPUAndGPU``, fp32: on the owner's
+    clips its embeddings and decisions were the CPU's, docs/measurements/identity-coreml-2026-11-30.md); an NVIDIA GPU
+    (``nvidia-smi`` reports memory): CUDA; otherwise the CPU. ``hardware``: a :func:`detect_hardware` result."""
+    host = hardware if hardware is not None else detect_hardware()
+    accelerator = host.get("accelerator")
+    if accelerator == "mps" or (host.get("os") == "darwin" and host.get("arch") in ("arm64", "aarch64")):
+        from ..providers.person_match import COREML_DEFAULT_UNITS
+        return {"device": "coreml", "compute_units": COREML_DEFAULT_UNITS, "host": "Apple silicon"}
+    if accelerator == "cuda":
+        return {"device": "cuda", "compute_units": None, "host": "NVIDIA GPU"}
+    return {"device": "cpu", "compute_units": None, "host": f"{host.get('os') or '?'} {host.get('arch') or '?'} without a GPU"}
+
+
 def _normalize_hardware(value):
     if value is None:
         return detect_hardware()
@@ -332,6 +350,9 @@ def make_plan(goals=(), overrides=(), hardware=None, *, roles=None, dependencies
         if "device" in selection["config"] or model in device_models:
             selection["config"]["device"] = device
         selection.update({"model": model, "role": role_id})
+        if selection.get("provider_profile") in ONNX_IDENTITY_PROFILES:
+            # not written into the config: the run chooses again on its own host (perception_parts.identity_device)
+            selection["runs_on"] = onnx_device(host)
         roles[role_id] = selection
 
     ram = sum(item["resources"]["ram_bytes"] for item in roles.values())
@@ -563,6 +584,11 @@ def _role_config(selection, weight_paths, source_dir):
     elif model == "faster_whisper.align_large_v3_turbo":
         weights = next(item for item in weight_paths if item["name"] == "model.bin")
         config.update(model_path=str(Path(weights["path"]).parent), sha256=weights["sha256"])
+    elif model.startswith("lvface.") and any(item["name"] == "det_10g.onnx" for item in weight_paths):
+        face = next(item for item in weight_paths if item["name"].startswith("LVFace-"))
+        detector = next(item for item in weight_paths if item["name"] == "det_10g.onnx")
+        config.update(path=face["path"], sha256=face["sha256"], detector_path=detector["path"],
+                      detector_sha256=detector["sha256"])
     elif model.startswith(("sherpa.", "lvface.")):
         config.update(path=first["path"], sha256=first["sha256"])
     elif model == "faster_whisper.small":

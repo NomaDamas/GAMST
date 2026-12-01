@@ -95,17 +95,29 @@ from .plugins import InputFrame
 from .redact import public_error, public_text
 
 CATCH_UP = dict(lag_ms=2000, max_lookback_ms=10000, tail_ms=1500, workers=2, speed=None, min_free_pct=None,
-                replica_mb=None)
+                replica_mb=None, sustain_ms=0)
 # Video (L2 for video, see Pipeline._skip_video): ``lag_ms`` is the deadline of a waiting frame, ``max_lookback_ms`` the
 # pre-roll (frames before the cut that only build state), ``tail_ms`` how far past the newest waiting frame the worker
 # owns (the live lane's own warm-up after it resumes), ``workers`` the L2 chains; ``min_free_pct`` / ``replica_mb``: a
 # chain is started only while free system memory stays above that share after taking ``replica_mb`` more. L2 is for
 # realtime only: a recording read at the pace of its processing (timing post) is never behind, so it is never cut.
+# ``sustain_ms`` (video): a real backlog only, never a moment's hiccup: the lane is cut when it has been more than
+# ``lag_ms`` behind for ``sustain_ms`` of capture time in a row and is not catching up (its lag did not fall over that
+# time); a lane that keeps up on average starts no L2 at all (owner, 2026-11-30: lanes are only a safety net). Beyond
+# ``HARD_LAG`` x ``lag_ms`` it is cut at once.
+HARD_LAG = 4
 
 GAPS = CapabilitySpec('pipeline.gaps', 'pipeline.gaps', 'events', 'gamst.pipeline', '1',
                       (OutputField('events', 'array'),), 'frame', interpretation='measurement', license='Apache-2.0')
 INSTRUCTIONS = CapabilitySpec('pipeline.instructions', 'pipeline.instructions', 'events', 'gamst.pipeline', '1',
                               (OutputField('events', 'array'),), 'frame', interpretation='measurement', license='Apache-2.0')
+# Where each input of a run began: one ``pipeline.input_start`` event when its first frame arrives. ``start_ms`` is that
+# frame's capture time; ``position_ms`` where it is in its recording (None for a live source), so a capture time t is
+# ``position_ms + t - start_ms`` into the recording; ``source``, ``name`` (a file's name, never its folder), ``fps``,
+# ``frames_in_source`` (the container's count) and ``sample_rate`` as the source says (``describe()``).
+INPUTS = CapabilitySpec('pipeline.inputs', 'pipeline.inputs', 'events', 'gamst.pipeline', '1',
+                        (OutputField('events', 'array'),), 'frame', interpretation='measurement', license='Apache-2.0')
+START_FIELDS = ('source', 'name', 'live', 'paced', 'fps', 'frames_in_source', 'sample_rate', 'position_ms')
 INSTRUCTABLE = ('terms', 'exemplar')     # reference kinds that may change while a run goes on; the others identify a person
 BACKLOG = 900                            # frames a lane holds (30 s of 30 fps video) ...
 BACKLOG_BYTES = 512 * 1024 * 1024        # ... and what all lanes of a Pipeline hold together
@@ -212,6 +224,15 @@ def memory_allows(more_mb, min_free_pct):
     return free is not None and total and (free - more_mb * 1024 * 1024) / total * 100 >= min_free_pct
 
 
+def _resources():
+    """The run's budget (gamst/resources.py): what GAMST may take of this machine."""
+    from .resources import status
+    try:
+        return status()
+    except ValueError as error:     # a setting that is not a number: said, not raised
+        return dict(error=str(error))
+
+
 async def _nth(called, index):
     """The output of one frame of a batched call."""
     return (await called)[index]
@@ -245,6 +266,7 @@ class Pipeline:
         self._pausable: dict[str, bool] = {}
         self.memories: dict[str, Any] = {}   # input id -> AudioMemory: audio kept for catch-up and verification
         self._video_memory = None            # VideoMemory of the ``backlog="spill"`` lanes (created by the first one)
+        self._rereaders = {}                 # input id -> its FileFrames (a re-readable recording), or None
         self._keeping_up = False             # a recording replayed at its pace: sampling and spilling lanes are not waited for
         self._post = False                   # timing post: a recording read at the pace of its processing; no spill, no L2
         human.pipeline = self
@@ -267,7 +289,7 @@ class Pipeline:
         self.inputs[input_id] = dict(source=source, modality=modality or getattr(source, 'modality', None),
                                      derived_from=derived_from, frames=0, first_ms=None, last_ms=None, done_ms=None, missed=0, gaps=0, off=None,
                                      offset_ms=offset_ms, ended=False, error=None, down=None, retries=0, opened=None,
-                                     outages=deque(maxlen=16), intervals=deque(maxlen=64), size=None)
+                                     outages=deque(maxlen=16), intervals=deque(maxlen=64), size=None, start=None)
         return self
 
     def add_reference(self, name, kind, value, *, label=None, consent=None):
@@ -492,7 +514,8 @@ class Pipeline:
                                   newest_ms=None, until=None, latency=deque(maxlen=LOG), lag=deque(maxlen=LOG),
                                   busy_ms=0., catch_up=catch_up, todos=deque(), claims=deque(maxlen=64), workers=[],
                                   catch=dict(skips=0, skipped_ms=0, done=0, failed=0, max_pending=0, max_pending_ms=0,
-                                             heard_ms=0, busy_ms=0., wait_ms=deque(maxlen=LOG), todos=deque(maxlen=64)),
+                                             heard_ms=0, busy_ms=0., wait_ms=deque(maxlen=LOG), todos=deque(maxlen=64),
+                                             intervals=0),
                                   slowdown=slowdown)
         if catch_up:
             for source, _ in links:
@@ -556,10 +579,37 @@ class Pipeline:
             if lane.get('backlog') != 'spill' or entry['paused'] or self._paced and not self._keeping_up:
                 return False    # timing post, or the input ended: what waits is worked off by the lane, nothing is late
             newest = self.inputs.get(head.source, {}).get('last_ms')
-            return newest is not None and newest - head.frame.timestamp_ms > config['lag_ms'] and \
-                self._video_chain(lane) is not None
+            ready = getattr(entry['module'], 'ready_ms', None)
+            if callable(ready) and newest is not None:
+                # a lane that reads another lane's per-frame output (the pose lane, the upstream person tracks) is behind
+                # only by what it could already process: waiting for that lane is not a backlog an L2 worker could take
+                given = ready()
+                newest = newest if given is None else min(newest, given)
+            if newest is None:
+                return False
+            lag = newest - head.frame.timestamp_ms
+            if not self._sustained(lane, config, newest, lag):
+                return False
+            return self._video_chain(lane) is not None
         return not self._paced and head.frame.modality == 'audio' and \
             _now_ms() - head.frame.timestamp_ms > config['lag_ms']
+
+    @staticmethod
+    def _sustained(lane, config, newest, lag):
+        """A video lane ``lag`` behind its input's newest frame: is it a real backlog (``sustain_ms``, :data:`CATCH_UP`)?"""
+        if lag <= config['lag_ms']:
+            lane.pop('behind', None)
+            return False
+        sustain = config.get('sustain_ms') or 0
+        if not sustain or lag > HARD_LAG * config['lag_ms']:
+            return True
+        behind = lane.setdefault('behind', dict(since=newest, lag=lag))
+        if newest - behind['since'] < sustain:
+            return False
+        if lag < behind['lag']:      # it is catching up by itself: look again over the next stretch
+            lane['behind'] = dict(since=newest, lag=lag)
+            return False
+        return True
 
     async def _skip(self, lane):
         """Skip the leader to now. The audio it did not hear becomes a TODO for a catch-up worker; nothing is lost.
@@ -629,14 +679,18 @@ class Pipeline:
 
     def _once(self, entry, output, late):
         """``late``: which lane commits (an L2 interval's id, None for the live lane). Drop an event another lane already
-        committed with the same label and person and an end within
-        ``SAME_EVENT_MS``: ownership by end time makes this rare; it is the stored record's safety net."""
+        committed with the same label and person (``person``, else ``person_id``, else ``who``: two people's events are
+        two) and an end within ``SAME_EVENT_MS``: ownership by end time makes this rare; it is the stored record's
+        safety net."""
         seen = entry.setdefault('ends', deque(maxlen=256))
 
         def fresh(event):
             if not isinstance(event, dict) or type(event.get('end_ms')) not in (int, float):
                 return True
-            key = (event.get('event'), event.get('label'), str(event.get('person')))
+            key = (event.get('event'), event.get('label'),
+                   str(event.get('person', event.get('person_id', event.get('who')))),
+                   # a track of the upstream lane has one id in every lane: two tracks' events are two
+                   event.get('track_id') if event.get('track_scope') == 'run' else None)
             if any(other_key == key and other_late != late and abs(end - event['end_ms']) <= SAME_EVENT_MS
                    for end, other_key, other_late in seen):
                 return False
@@ -702,7 +756,13 @@ class Pipeline:
         start = max(first, owned + 1)
         until = max(newest + int(config['tail_ms']), start)
         recent = lane.get('recent') or deque()
-        pre = [item for item in recent if item.frame.timestamp_ms >= start - config['max_lookback_ms']]
+        # where the pre-roll starts: ``max_lookback_ms`` before, or where the leader says its state must be rebuilt from
+        # (``catch_up_from``: the upstream person-track lane, from before the last face that confirmed a person)
+        lookback = start - config['max_lookback_ms']
+        rule = getattr(self.modules[name]['module'], 'catch_up_from', None)
+        if callable(rule):
+            lookback = max(lookback, min(start, int(rule(start))))
+        pre = [item for item in recent if item.frame.timestamp_ms >= lookback]
         for item in list(recent):
             if item not in pre:
                 self._release(item)
@@ -711,8 +771,8 @@ class Pipeline:
         # lane gives its own back)
         for item in sorted(lane['busy'], key=lambda item: item.frame.timestamp_ms):
             at = item.frame.timestamp_ms
-            if item.media and item.frame.data is not None and start - config['max_lookback_ms'] <= at < start:
-                kept = self.video_memory().keep(item.frame.data)
+            if item.media and item.frame.data is not None and lookback <= at < start:
+                kept = self._keep(item.frame.data, item.source, at)
                 if kept is not None:
                     pre.append(_Item(list(item.names), replace(item.frame, data=None), True, False, source=item.source,
                                      kept=kept))
@@ -729,7 +789,11 @@ class Pipeline:
         todo = dict(id=catch['skips'], video=True, source=items[0].source, names=list(items[0].names), chain=chain,
                     snapshots=snapshots,
                     start_ms=start, end_ms=until, from_ms=pre[0].frame.timestamp_ms if pre else start, until_ms=until,
-                    frames=len(items), items=pre + items, created=time.monotonic(), state='waiting', snapshot=None)
+                    frames=len(items), items=pre + items, created=time.monotonic(), state='waiting', snapshot=None,
+                    lookback_ms=start - lookback)
+        jumped = getattr(self.modules[name]['module'], 'skipped', None)
+        if callable(jumped):        # the leader of a video lane: it jumps over [start, until] (an upstream lane holds it)
+            await _call(jumped, start, until)
         catch['skipped_ms'] += until - start
         entry['todos'].append(todo)
         lane.setdefault('collecting', []).append(todo)
@@ -749,7 +813,7 @@ class Pipeline:
             if item.frame.timestamp_ms > todo['until_ms'] or todo['state'] in ('done', 'failed', 'cancelled'):
                 lane['collecting'].remove(todo)
                 continue
-            kept = self.video_memory().keep(item.frame.data)
+            kept = self._keep(item.frame.data, item.source, item.frame.timestamp_ms)
             if kept is None:        # beyond the disk bound: the worker ends there (its end is declared)
                 lane['collecting'].remove(todo)
                 todo['until_ms'] = min(todo['until_ms'], item.frame.timestamp_ms - 1)
@@ -761,7 +825,7 @@ class Pipeline:
         """One L2 interval: a chain of forks processes its frames (pre-roll, owned, to its end), commits its events
         as corrections at their capture times, and gives the frames back."""
         lane, catch = entry['lane'], entry['catch']
-        started, forks, done = time.monotonic(), {}, 0
+        started, forks, done, last = time.monotonic(), {}, 0, None
         low, high = todo['start_ms'], todo['until_ms']
 
         def keep(start_ms, end_ms):
@@ -772,6 +836,8 @@ class Pipeline:
                 forks[member] = await _call(self.modules[member]['module'].fork)
                 if member in todo['snapshots'] and callable(getattr(forks[member], 'restore', None)):
                     await _call(forks[member].restore, todo['snapshots'][member])
+                if callable(getattr(forks[member], 'owns', None)):     # what of its frames is its own (the rest: pre-roll)
+                    await _call(forks[member].owns, low, high)
             context = _Context(lane, forks=forks, keep=keep, correction=True, owner=todo['id'])   # L2: realtime only
             leader, width = forks[name], int(lane.get('batch') or 1)
             source = self.inputs.get(todo['source'], {})
@@ -786,24 +852,38 @@ class Pipeline:
                 batch = [item for item in waiting[:width] if item.frame.timestamp_ms <= todo['until_ms']]
                 if not batch:
                     break
-                frames = [replace(item.frame, data=self._video_memory.take(item.kept)) for item in batch]
+                ready, frames = [], []
+                for item in batch:
+                    data = await self._take(item)
+                    if data is None:        # its recording no longer gives the same frame: declared, never another
+                        self._gap(name, list(item.names), item.frame.timestamp_ms, item.frame.timestamp_ms, 1,
+                                  'backlog', subject_id=item.frame.subject_id, extend=True)
+                        self._release(item)
+                        continue
+                    ready.append(item)
+                    frames.append(replace(item.frame, data=data))
+                if not frames:
+                    done += len(batch)
+                    continue
                 if len(frames) > 1 and callable(getattr(leader, 'process_batch', None)):
                     outputs = await _call(leader.process_batch, frames)
                 else:
                     outputs = [await _call(leader.process, frame) for frame in frames]
-                for item, frame, output in zip(batch, frames, outputs):
-                    await self._commit(name, entry, frame, output, context, keep=keep)
+                for item, frame, output in zip(ready, frames, outputs):
+                    self._hand_on(await self._commit(name, entry, frame, output, context, keep=keep))
                     for member in item.names:
                         if member != name and member in forks:
-                            await self._commit(member, self.modules[member], frame,
-                                               await _call(forks[member].process, frame), context, keep=keep)
+                            self._hand_on(await self._commit(member, self.modules[member], frame,
+                                                             await _call(forks[member].process, frame), context,
+                                                             keep=keep))
                     self._release(item)
                 done += len(batch)
+                last = frames[-1]
                 catch['heard_ms'] += round(frames[-1].timestamp_ms - frames[0].timestamp_ms) + 1
             for member, fork in forks.items():
-                if callable(getattr(fork, 'finish', None)) and done:
+                if callable(getattr(fork, 'finish', None)) and last is not None:
                     output = await _call(fork.finish)
-                    await self._commit(member, self.modules[member], frames[-1], output, context, keep=keep)
+                    self._hand_on(await self._commit(member, self.modules[member], last, output, context, keep=keep))
             todo['state'] = 'done'
             catch['done'] += 1
         except asyncio.CancelledError:
@@ -821,6 +901,12 @@ class Pipeline:
             todo['items'] = []
             if todo in (lane.get('collecting') or ()):
                 lane['collecting'].remove(todo)
+            back = getattr(self.modules[name]['module'], 'caught_up', None)
+            if callable(back):      # what the leader held for this interval is settled (done or failed)
+                try:
+                    await _call(back, low, high)
+                except Exception:
+                    pass
             for member, fork in forks.items():
                 back = getattr(self.modules[member]['module'], 'give_back', None)
                 try:
@@ -833,6 +919,7 @@ class Pipeline:
             took = time.monotonic() - started
             catch['busy_ms'] += 1000 * took
             catch['wait_ms'].append(round(1000 * (time.monotonic() - todo['created'])))
+            catch['intervals'] += 1      # every finished or failed interval (todos keeps the newest 64)
             catch['todos'].append(dict(id=todo['id'], start_ms=todo['start_ms'], end_ms=todo['until_ms'],
                                        from_ms=todo['from_ms'], state=todo['state'], frames=done,
                                        took_ms=round(1000 * took), **({'error': todo['error']} if 'error' in todo else {})))
@@ -840,6 +927,12 @@ class Pipeline:
                 entry['todos'].remove(todo)
             if not self._closed:
                 self._start_catch_up(name)
+
+    def _hand_on(self, records):
+        """An L2 chain's committed records go to the application's hook too (a view shows them late, a report keeps
+        them), with the next frame's (from #386)."""
+        if self._collected is not None and records:
+            self._collected += records
 
     async def _feed_fork(self, source, frame, output, context):
         """Route a result of an L2 chain to the chain's modules that read it (their forks); nothing else sees it."""
@@ -918,6 +1011,7 @@ class Pipeline:
             catch['busy_ms'] += 1000 * took
             catch['heard_ms'] += round(heard)
             catch['wait_ms'].append(round(1000 * (time.monotonic() - todo['created'])))
+            catch['intervals'] += 1      # every finished or failed interval (todos keeps the newest 64)
             catch['todos'].append(dict(id=todo['id'], start_ms=todo['start_ms'], end_ms=todo['end_ms'],
                                        from_ms=todo['from_ms'], state=todo['state'], heard_ms=round(heard),
                                        took_ms=round(1000 * took), **({'error': todo['error']} if 'error' in todo else {})))
@@ -1107,6 +1201,8 @@ class Pipeline:
             entry['last_ms'], entry['size'] = frame.timestamp_ms, getattr(frame.data, 'shape', (None, None))[:2]
             if entry['first_ms'] is None:
                 entry['first_ms'] = frame.timestamp_ms
+                if entry['derived_from'] is None:      # a module's derived input begins where its own input did
+                    await self._commit_start(source, entry, frame)
             if entry['off'] is not None:
                 off, entry['off'] = entry['off'], None
                 gap = True
@@ -1154,9 +1250,10 @@ class Pipeline:
     def _enqueue(self, lane, item):
         if item.media and lane['lost']:
             item.gap, lane['lost'] = True, False
+        # an image only: a derived video input that carries joints (PrivatePoses) stays as it is
         if lane.get('backlog') == 'spill' and not self._post and item.media and item.frame.modality == 'video' \
-                and item.frame.data is not None:
-            item.kept = self.video_memory().keep(item.frame.data)
+                and hasattr(item.frame.data, 'shape'):
+            item.kept = self._keep(item.frame.data, item.source, item.frame.timestamp_ms)
             if item.kept is None:      # beyond the memory's disk bound: declared, as a frame the lane could not take
                 lane['lost'] = True
                 lane['dropped'] += 1
@@ -1260,6 +1357,37 @@ class Pipeline:
                 self._say(note)
         return self._video_memory
 
+    def _keep(self, data, source, timestamp_ms):
+        """Keep a frame of input ``source`` in the video memory; a re-readable recording keeps only where it is
+        (beyond the memory: no pixel is stored, :mod:`gamst.providers.video_memory`)."""
+        return self.video_memory().keep(data, origin=self._origin(source, timestamp_ms))
+
+    def _origin(self, source, timestamp_ms):
+        """``(reader, index)`` of a frame of a seekable recording (``position_of`` / ``rereader`` of its input), else
+        None (a camera: its frames are compressed instead)."""
+        entry = self.inputs.get(source)
+        given = entry and entry.get('source')
+        position_of = getattr(given, 'position_of', None)
+        if not callable(position_of) or not callable(getattr(given, 'rereader', None)):
+            return None
+        index = position_of(timestamp_ms - entry['offset_ms'])
+        if index is None:
+            return None
+        if source not in self._rereaders:
+            try:
+                self._rereaders[source] = given.rereader()
+            except Exception:       # it cannot be read again: its frames are stored
+                self._rereaders[source] = None
+        reader = self._rereaders[source]
+        return None if reader is None else (reader, index)
+
+    async def _take(self, item):
+        """A waiting frame's data back from the video memory (decoding is done beside the event loop), or None."""
+        kept = item.kept
+        if kept.origin is None and kept.future is None and kept.chunk is None:      # in memory, or the raw spill file
+            return self._video_memory.take(kept)
+        return await asyncio.to_thread(self._video_memory.take, kept)
+
     def _release(self, item):
         if item.kept is not None:   # a frame of the video memory (False: already given back): never in ``_held``
             if item.kept is not False:
@@ -1339,8 +1467,8 @@ class Pipeline:
                     taken = []
                     while lane['frames'] and len(taken) < lane['batch'] and lane['name'] in lane['frames'][0].names:
                         item = lane['frames'].popleft()
-                        if item.kept:
-                            item.frame = replace(item.frame, data=self._video_memory.take(item.kept))
+                        if item.kept and not await self._back(lane, item):
+                            continue
                         lane['busy'].append(item)
                         taken.append(item)
                     if taken:
@@ -1350,8 +1478,8 @@ class Pipeline:
                 while lane['frames'] and len(running) < lane['width'] and not all(
                         self.modules[name]['paused'] for name in lane['frames'][0].names):
                     item = lane['frames'].popleft()
-                    if item.kept:     # back from the video memory, for as long as the lane runs it
-                        item.frame = replace(item.frame, data=self._video_memory.take(item.kept))
+                    if item.kept and not await self._back(lane, item):    # back from the video memory, while it runs
+                        continue
                     lane['busy'].append(item)
                     parallel = lane['width'] > 1 and lane['name'] in item.names and leader['enabled']
                     running.append((item, asyncio.create_task(self._process(leader, item.frame)) if parallel else None))
@@ -1371,6 +1499,19 @@ class Pipeline:
                     task.cancel()
                 lane['busy'].remove(item)
                 self._release(item)
+
+    async def _back(self, lane, item):
+        """A waiting frame's data, back for as long as the lane runs it; False (declared a gap, given back) when its
+        recording no longer gives the same frame."""
+        data = await self._take(item)
+        if data is None:
+            frame = item.frame
+            self._gap(lane['name'], list(item.names), frame.timestamp_ms, frame.timestamp_ms, 1, 'backlog',
+                      subject_id=frame.subject_id, extend=True)
+            self._release(item)
+            return False
+        item.frame = replace(item.frame, data=data)
+        return True
 
     async def _run_item(self, lane, item, task):
         context = _Context(lane)
@@ -1460,6 +1601,37 @@ class Pipeline:
         pending['reasons'].add(reason)
         pending['modules'].update(affected)
         pending['capabilities'].update(filter(None, (self._capability(self.modules[name]) for name in affected)))
+
+    def _start_of(self, input_id, entry, frame):
+        """The ``pipeline.input_start`` event of an input's first frame (:data:`INPUTS`)."""
+        source = entry['source']
+        describe = getattr(source, 'describe', None)
+        try:
+            said = describe() if callable(describe) else {}
+        except Exception:      # a source that cannot say is still an input that began
+            said = {}
+        said = said if isinstance(said, dict) else {}
+        if source is None:
+            said = dict(source='host', **said)
+        event = dict(event='pipeline.input_start', input=input_id, modality=frame.modality, start_ms=frame.timestamp_ms,
+                     offset_ms=entry['offset_ms'])
+        for key in START_FIELDS:
+            value = said.get(key)
+            if key == 'name' and isinstance(value, str):
+                value = public_text(value.replace('\\', '/').rsplit('/', 1)[-1])[:200] or None
+            if type(value) in (int, float, bool) or isinstance(value, str) and key in ('source', 'name'):
+                event[key] = value
+        event.setdefault('source', type(source).__name__)
+        event.setdefault('position_ms', None)
+        return event
+
+    async def _commit_start(self, input_id, entry, frame):
+        """Commit where ``input_id`` began, once per run (:data:`INPUTS`); also kept for :meth:`status`."""
+        event = entry['start'] = self._start_of(input_id, entry, frame)
+        self.human.register_capability(INPUTS)
+        return await self.human.push_observation(
+            INPUTS.id, dict(events=[dict(event)]), subject_id=frame.subject_id, timestamp_ms=frame.timestamp_ms,
+            sensor=SensorMetadata(source_id=self.name, sensor_id=input_id, sequence=0))
 
     async def commit_gaps(self, *, force=False):
         """Commit what was lost as ``pipeline.gaps`` records (one per place and second, merged in between)."""
@@ -1799,14 +1971,19 @@ class Pipeline:
         return outputs
 
     async def _commit(self, name, entry, frame, output, context, *, keep=None):
-        if keep is None and entry['claims']:     # catch-up workers own these capture times
+        if getattr(entry['module'], 'events_by_lane', False):
+            # a module whose events are about its own lane's state (who a track is: an L2 fork has tracks of its own),
+            # not counts: every lane keeps them whole, so what reads it in that lane (and the Store) sees every change
+            keep = None
+        elif keep is None and entry['claims']:     # catch-up workers own these capture times
             claims, by_end = list(entry['claims']), entry.get('claim_by') == 'end'
 
             def keep(start_ms, end_ms):
                 at = end_ms if by_end else (start_ms + end_ms) / 2
                 return not any(low <= at <= high for low, high in claims)
         output = self._trim(entry, output, keep)
-        if entry.get('claim_by') == 'end' and output:     # the safety net of L2 ownership: no event twice
+        if entry.get('claim_by') == 'end' and output and not getattr(entry['module'], 'events_by_lane', False):
+            # the safety net of L2 ownership: no event twice
             output = self._once(entry, output, context.owner)
         if context.correction and output:
             output = [_corrected(item) for item in output] if isinstance(output, list) else _corrected(output)
@@ -2108,6 +2285,10 @@ class Pipeline:
             memory.close()
         if self._video_memory is not None:
             self._video_memory.close()
+        for reader in self._rereaders.values():
+            if reader is not None:
+                reader.close()
+        self._rereaders = {}
         if getattr(self.human, 'pipeline', None) is self:
             self.human.pipeline = None
 
@@ -2130,7 +2311,8 @@ class Pipeline:
         return dict(entry['catch_up'], skips=catch['skips'], skipped_ms=catch['skipped_ms'], done=catch['done'],
                     failed=catch['failed'], pending=len(entry['todos']), max_pending=catch['max_pending'],
                     max_pending_ms=catch['max_pending_ms'], heard_ms=catch['heard_ms'], busy_ms=round(catch['busy_ms']),
-                    todo_to_done_ms=_percentiles(catch['wait_ms']), todos=list(catch['todos']))
+                    todo_to_done_ms=_percentiles(catch['wait_ms']), intervals=catch['intervals'],
+                    todos=list(catch['todos']), todos_shown=f"the newest {catch['todos'].maxlen} of {catch['intervals']}")
 
     def status(self):
         """What is connected, on, behind, lost and complete; times are capture times in ms.
@@ -2151,11 +2333,13 @@ class Pipeline:
             **({'mode_changes': [dict(item) for item in self.mode_changes]} if self.mode_changes else {}),
             backlog_bytes=self._held_bytes, max_backlog_bytes=self.max_backlog_bytes,
             **({'audio_memory': {key: memory.status() for key, memory in self.memories.items()}} if self.memories else {}),
+            resources=_resources(),
             **({'video_memory': self._video_memory.status()} if self._video_memory is not None else {}),
             inputs={key: dict(modality=value['modality'], frames=value['frames'], last_ms=value['last_ms'],
                               derived_from=value['derived_from'], host_fed=value['source'] is None,
                               missed=value['missed'], gaps=value['gaps'],
                               offset_ms=value['offset_ms'], ended=value['ended'],
+                              **({'start': dict(value['start'])} if value['start'] else {}),
                               **({'error': value['error']} if value['error'] else {}),
                               **({'down_since_ms': value['down']['since']} if value['down'] is not None else {}),
                               **({'outages': [dict(item) for item in value['outages']]} if value['outages'] else {}),

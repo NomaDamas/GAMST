@@ -199,6 +199,7 @@ class UltralyticsObjects:
 
 class UltralyticsPoseModels:
     """YOLO26-pose in the worker: the same calls as :class:`gamst.providers.rtmw_pose.RTMWModels`."""
+    points = POINTS     # joints per person (the worker's array width)
 
     def __init__(self, path, sha256, *, device='auto', precision='auto', engine='auto', imgsz=640, conf=.25, max_poses=4,
                  **_):
@@ -207,8 +208,11 @@ class UltralyticsPoseModels:
         self.imgsz, self.conf, self.max_poses = imgsz, conf, int(max_poses)
         self.version = f"yolo26-pose:{sha256[:16]}:{self.run['engine']}-{self.run['precision']}"
 
-    def infer_batch(self, images, timestamps_ms=None):
-        """BGR images -> per image (boxes xyxy, keypoints (n, 17, 2) pixels, scores (n, 17))."""
+    def infer_batch(self, images, timestamps_ms=None, boxes=None):
+        """BGR images -> per image (boxes xyxy, keypoints (n, 17, 2) pixels, scores (n, 17)). YOLO26-pose finds the
+        people itself: given boxes (an upstream track lane's) are refused, not ignored."""
+        if boxes is not None:
+            raise ValueError('ultralytics.pose detects people itself; it does not take boxes')
         import numpy as np
         results = self.model.predict(list(images), imgsz=self.imgsz, conf=self.conf, device=_device(self.run),
                                      max_det=self.max_poses, verbose=False,

@@ -24,6 +24,8 @@ A recipe composes parts GAMST already has (``gamst/recipes/parts.py``) into a
   gamst recipe run scene --video FILE ...                               a file's pictures and its own sound
   gamst recipe run person-action-count ... --with-role vision.depth@500 any registry role, here every 500 ms
   gamst recipe roles                                                    which roles that can be, and why not
+  gamst recipe compose request.json --out mine.json [--start]           a recipe from a structured request
+                                                                        (inputs, who, what, mode, timing; recipes/compose.py)
 
 Recipe file::
 
@@ -154,6 +156,10 @@ def choose(recipe, include=(), exclude=()):
 POSE_PARTS = {'mediapipe': 'mediapipe-pose', 'rtmw': 'rtmw-pose', 'sapiens2': 'sapiens2-pose', 'yolo26': 'yolo26-pose'}
 # yolo26-pose reads like RTMW: its 17 COCO points are the first 17 of COCO-WholeBody (the same indices)
 POSE_SOURCES = {'mediapipe-pose': None, 'rtmw-pose': 'rtmw', 'sapiens2-pose': 'sapiens2', 'yolo26-pose': 'rtmw'}
+# Pose models only ``--pose`` selects: never measured, kept or fallen back to by :func:`choose_pose`. Sapiens2: its
+# licence (no biometric processing or surveillance, Meta audit rights) is the owner's to accept, and on the owner's clip
+# it took 6.5 s per frame on an M2 Pro for the same 16/16 as RTMW-l (docs/measurements/testbed-2026-11-26.md).
+OPT_IN_POSE = frozenset({'sapiens2'})
 
 
 def with_pose(recipe, candidate, *, module=None):
@@ -192,19 +198,95 @@ def with_pose(recipe, candidate, *, module=None):
 WARM_UP_MS = 200      # a pose model's own state after a cut (tracking boxes, VIDEO mode): about 12 frames at 60 fps
 
 
-def pre_roll_ms(movement):
+def pre_roll_ms(movement, *, warm_up=True):
     """How much video before a cut an L2 worker (or the live lane after its jump) needs to see a movement that ends
     after the cut: an ordered rule's ``within_ms`` and ``hold_ms`` summed plus three rate windows, or the longest
-    example; plus the pose model's warm-up."""
+    example; plus the pose model's warm-up (``warm_up``; none when the pose crops the upstream lane's boxes: it then
+    has no state of its own, the pre-roll is the rule's own windows only)."""
     from ..providers.movement_rule import RATE_MS
+    warm = WARM_UP_MS if warm_up else 0
     rule = movement.get('rule') if isinstance(movement, dict) else None
     if isinstance(rule, dict) and isinstance(rule.get('steps'), list):
         steps = rule['steps']
-        return int(sum(step.get('within_ms', 0) + step.get('hold_ms', 0) for step in steps) + 3 * RATE_MS + WARM_UP_MS)
+        return int(sum(step.get('within_ms', 0) + step.get('hold_ms', 0) for step in steps) + 3 * RATE_MS + warm)
     spans = [example.get('span_ms') for example in (movement.get('positives') or ()) if isinstance(example, dict)] \
         if isinstance(movement, dict) else []
     spans = [span for span in spans if type(span) in (int, float)]
-    return int(max(spans) + 3 * RATE_MS + WARM_UP_MS) if spans else 1000
+    return int(max(spans) + 3 * RATE_MS + warm) if spans else 1000
+
+
+IDENTITY = ('upstream', 'lanes')
+# The upstream person-track lane's fallback (gamst/providers/person_tracks.py): cut only when it is this far behind
+# (its cadences adapt long before), and its catch-up starts at most this long before the cut.
+UPSTREAM_CATCH_UP = dict(lag_ms=5000, max_lookback_ms=15000, tail_ms=0, workers=1, sustain_ms=1000)
+
+
+def with_identity(recipe, mode='upstream'):
+    """``--identity``: where who each person is is decided.
+
+    ``upstream`` (default): one person-track lane per input (``person_tracks``, :mod:`gamst.providers.person_tracks`)
+    detects, tracks and binds every person before the pose lane; the pose lane (and each of its L2 intervals) crops that
+    lane's boxes and keeps its track ids, with no detector, tracker or binding of its own. The recipe's
+    ``person_binding`` item becomes that lane, with its settings (``--set person_binding.KEY`` still reaches it); the
+    pose item's ``det_every_ms`` goes with the detector. ``lanes``: the old path, kept for comparison (each pose lane
+    detects, tracks and binds; an L2 interval takes over who a track is by box overlap at its cut).
+
+    Only a recipe whose pose is RTMW and whose binding reads the pose joints changes; any other is returned as it is."""
+    if mode not in IDENTITY:
+        raise SystemExit(f"--identity is one of {', '.join(IDENTITY)}")
+    items = recipe['modules']
+    binding = next((item for item in items if item['use'] == 'person-binding'), None)
+    pose = next((item for item in items if item['use'] == 'rtmw-pose'), None)
+    if mode == 'lanes' or binding is None or pose is None or \
+            not set(binding.get('consumes', ())) & ({pose['name']} | set(pose.get('emits', ()))):
+        return recipe
+    inputs = {item['id'] for item in recipe['inputs']}
+    camera = [source for source in binding['consumes'] if source in inputs] or \
+        [source for source in pose['consumes'] if source in inputs]
+    name = 'person_tracks'
+    tracks = {key: value for key, value in binding.items() if key not in ('optional', 'parts', 'consumes_with',
+                                                                          'consumes_without', 'consumes_optional')}
+    pose_catch = pose.get('catch_up') or {}
+    tracks.update(name=name, use='person-tracks', consumes=camera, backlog='spill', pausable=False,
+                  det_every_ms=binding.get('det_every_ms', pose.get('det_every_ms', 500)),
+                  max_poses=pose.get('max_poses', 4),
+                  # its catch-up worker shares the lane's models (no new worker): only the free-memory floor applies
+                  catch_up=dict(UPSTREAM_CATCH_UP, **{key: pose_catch[key] for key in ('min_free_pct',) if key in pose_catch},
+                                **(binding.get('catch_up') or {})))
+    renamed = {binding['name']: name}
+
+    def source(value):
+        owner, colon, output = str(value).partition(':')
+        return f'{renamed.get(owner, owner)}{colon}{output}'
+
+    modules = []
+    for item in items:
+        if item is binding:
+            continue
+        if item is pose:
+            catch = dict(pose_catch, sustain_ms=pose_catch.get('sustain_ms', 1000))   # L2 on a real backlog only
+            modules.append(tracks)
+            # det_every_ms stays on the pose item too: its worker does not detect then, but choose_pose's measured
+            # rate counts the detector at that interval (it runs upstream on the same GPU)
+            modules.append(dict(pose, tracks=name, catch_up=catch, upstream_boxes=True))
+            continue
+        changed = dict(item)
+        for key in ('consumes', 'consumes_optional'):
+            if key in changed:
+                changed[key] = [source(value) for value in changed[key]]
+        for key in ('consumes_without', 'consumes_with'):
+            if isinstance(changed.get(key), dict):
+                changed[key] = {renamed.get(owner, owner): [source(value) for value in values]
+                                for owner, values in changed[key].items()}
+        if changed.get('replaces'):
+            changed['replaces'] = [renamed.get(other, other) for other in _listed(changed['replaces'])]
+        modules.append(changed)
+    if not any(item['name'] == name for item in modules):      # the pose came before the binding: keep the order sound
+        modules.insert(next(index for index, item in enumerate(modules) if item['use'] == 'rtmw-pose'), tracks)
+    references = [dict(item, **{'for': [renamed.get(other, other) for other in _listed(item.get('for'))]})
+                  if item.get('for') else item for item in recipe.get('references', ())]
+    # the old path, should the pose model be replaced (choose_pose's fallback to a pose without upstream boxes)
+    return dict(recipe, modules=modules, references=references, identity='upstream', lanes_recipe=recipe)
 
 
 def with_pre_roll(recipe, exemplar):
@@ -217,7 +299,7 @@ def with_pre_roll(recipe, exemplar):
         movement = json.loads(Path(exemplar).read_text())
     except (OSError, ValueError):
         movement = {}
-    pre = pre_roll_ms(movement)
+    pre = pre_roll_ms(movement, warm_up=not any(item.get('upstream_boxes') for item in wanted))
     return dict(recipe, modules=[dict(item, catch_up={key: pre if value == 'pre_roll' else value
                                                       for key, value in item['catch_up'].items()})
                                  if item in wanted else item for item in recipe['modules']])
@@ -421,6 +503,13 @@ def load(name, include=(), exclude=(), with_roles=(), keep=None, *, stack=None, 
     """
     path, raw = read_recipe(name)
     raw = variant(raw, stack=stack, sport=sport, timing=timing)
+    return validate(raw, path, include, exclude, with_roles, keep)
+
+
+def validate(raw, path, include=(), exclude=(), with_roles=(), keep=None):
+    """A recipe's content (from a file, or composed: :mod:`gamst.recipes.compose`) validated, optional modules resolved:
+    every input is a known part read from sources it supports, every module a known part whose ``consumes`` an input or
+    an earlier module provides, the view a view. ``path`` names it in messages."""
     recipe = choose(raw, include, exclude)
     for wanted in with_roles:
         recipe = add_role(recipe, wanted)
@@ -581,6 +670,8 @@ def plan(recipe, models=None, hardware=None, isolation='venv'):
     from ..crew.setup import make_plan, models_root
     steps = make_plan(roles=roles(recipe), dependencies=False, isolation=isolation, hardware=hardware)
     steps['recipe'] = recipe['name']
+    from .choices import rules
+    steps['choices'] = rules(recipe)       # what the run resolves by itself, and how (gamst/recipes/choices.py)
     steps['models_dir'] = str(Path(models).expanduser().absolute() if models else models_root())
     return steps
 
@@ -697,6 +788,8 @@ async def choose_pose(recipe, args, pipeline):
     item = next((item for item in recipe['modules'] if item['use'] in POSE_SOURCES and item.get('choose')), None)
     if item is None or getattr(args, 'pose', None) or timing(args) != 'realtime':
         return None
+    if POSE_SOURCES[item['use']] in OPT_IN_POSE or str(item['choose'].get('fallback', '')).split('.', 1)[0] in OPT_IN_POSE:
+        return None          # an opt-in model is only ever the one --pose names
     module = pipeline.modules[item['name']]['module']
     if not callable(getattr(module, 'benchmark', None)):
         return None
@@ -1008,6 +1101,61 @@ def _without(recipe, reference):
     return f"; or leave that part out: --without {(_listed(readers[0].get('parts')) or [readers[0]['name']])[-1]}"
 
 
+def not_given(recipe, args, include=()):
+    """Optional modules that read a reference marked ``"optional": true`` that the command line did not give; a module
+    marked ``"runs_without_reference": true`` stays (``person_binding``: it runs with nobody enrolled, so a person can
+    be enrolled over MCP while the run goes on). Asked for by name, they stay."""
+    left = []
+    for reference in recipe.get('references', ()):
+        if not reference.get('optional') or getattr(args, reference['kind'], None):
+            continue
+        for item in recipe.get('modules', ()):
+            if item['name'] in _listed(reference.get('for')) and item.get('optional') == 'on' and \
+                    not item.get('runs_without_reference') and \
+                    item['name'] not in include and not set(_listed(item.get('parts'))) & set(include):
+                left.append(item['name'])
+    return left
+
+
+def with_who(recipe, args, references, modules):
+    """``--who NAME``: the movement is counted for that enrolled person (events whose ``who`` is NAME). Refused before
+    the run, in the same words as MCP and the HUD, when no checked person reference of that name is given or nothing
+    binds people to tracks (``person-binding``)."""
+    who = getattr(args, 'who', None)
+    if not who:
+        return references
+    from ..person_reference import refusal, require
+    persons = {reference['name']: dict(kind='person', value=value) for reference, value, _ in references
+               if reference['kind'] == 'person'}
+    try:
+        require(who, persons, session=run_session(args))
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    if not any(item['use'] in ('person-binding', 'person-tracks') for item in modules):
+        raise SystemExit(refusal(who, ['this run has no person-binding module (it was left out); run it with '
+                                       '--with person_binding']))
+    found = []
+    for reference, value, consent in references:
+        if reference['kind'] == 'exemplar' and isinstance(value, dict):
+            value = dict(value, who=who)
+        found.append((reference, value, consent))
+    return found
+
+
+def run_session(args):
+    """The identity of the recording a run (or an enrollment) reads (:func:`gamst.person_reference.session_of`); None for a
+    live input: appearance enrolled from a recording is trusted in that recording only."""
+    video = getattr(args, 'video', None)
+    video = video[0] if isinstance(video, list) and len(video) == 1 else video
+    if not isinstance(video, str):
+        return None
+    path = Path(video.split('@', 1)[0]).expanduser()
+    if not path.is_file():
+        return None
+    from ..person_reference import session_of
+    return session_of(path)
+
+
 def reference_values(recipe, args):
     """[(reference, value, consent)]; says everything that is missing at once, and how to run without it."""
     found, missing = [], []
@@ -1017,6 +1165,8 @@ def reference_values(recipe, args):
         except SystemExit as error:
             if reference['kind'] not in ('voice', 'person', 'exemplar', 'terms') or getattr(args, reference['kind'], None):
                 raise       # given, but unusable
+            if reference.get('optional'):
+                continue    # not given: what reads it runs without it, or was left out (not_given)
             missing.append(f'{error}{_without(recipe, reference)}')
     if missing:
         raise SystemExit('\n'.join(missing))
@@ -1033,6 +1183,11 @@ def _reference_value(reference, args):
             raise SystemExit(f"this recipe needs an enrolled {kind}: run 'gamst recipe enroll --kind {kind}' and "
                              f'pass --{kind} FILE ({name})')
         value, consent = saved_reference(path, kind)
+        if kind == 'person':        # few-shot identity is required and checked before anything starts (decision 44)
+            from ..person_reference import check, name_of, refusal
+            verdict = check(value, session=run_session(args))
+            if not verdict['ok']:
+                raise SystemExit(refusal(name_of(value, name), verdict['problems']))
         if kind == 'voice' and hasattr(args, 'voice_min_quality'):    # a run: is the reference one person's voice?
             from ..voice_quality import from_args, hud_line
             value, consent, args.voice_quality = from_args(value, consent, args)
@@ -1086,7 +1241,7 @@ async def build_pipeline(recipe, args, human, *, sources=None, modules=None, lan
                                           or present & set(_listed(item['for']))])
     remote_asr_preflight(recipe, modules, getattr(args, 'allow_remote_asr', False))
     pipeline = Pipeline(human, re.sub(r'[^A-Za-z0-9_.:-]', '-', recipe['name']))
-    references = reference_values(recipe, args)
+    references = with_who(recipe, args, reference_values(recipe, args), modules)
     pipeline.voice_quality = getattr(args, 'voice_quality', None)      # shown by the live view when low
     mode, search = _mode(args)
     pipeline.mode, pipeline.search = mode, search       # gamst.counting: count (default) or search
@@ -1119,8 +1274,8 @@ async def build_pipeline(recipe, args, human, *, sources=None, modules=None, lan
                    references={reference['name']: value for reference, value, _ in references},
                    allow_remote_asr=getattr(args, 'allow_remote_asr', False),
                    allow_remote_diarization=getattr(args, 'allow_remote_diarization', False),
-                   record_dir=getattr(args, 'record_dir', None), replay=replay,
-                   efficienttam_source=getattr(args, 'efficienttam_source', None),
+                   record_dir=getattr(args, 'record_dir', None), replay=replay, session=run_session(args),
+                   efficienttam_source=getattr(args, 'efficienttam_source', None), timing=timing(args),
                    count_on=getattr(args, 'count_on', None), fast=getattr(args, 'fast', None),
                    show=getattr(args, 'refine_show', False), cached=getattr(args, 'refine_cached', None))
     context['timing'] = timing(args)
@@ -1145,6 +1300,8 @@ async def build_pipeline(recipe, args, human, *, sources=None, modules=None, lan
             await pipeline.close()   # workers of the modules already built
             raise
     pipeline.recipe_context = context    # what a module added while it runs is built with
+    if context.get('devices'):           # where each model runs (get_pipeline's notes, the report, the HUD)
+        pipeline.notes['devices'] = {role: dict(value) for role, value in context['devices'].items()}
     return pipeline
 
 
@@ -1267,8 +1424,22 @@ class _LiveMCP:
         await self.server.close()
 
 
-async def run_pipeline(recipe, args):
+async def run_pipeline(recipe, args, *, human=None, out=None):
+    """Run a loaded recipe to the end of its input and return its report.
+
+    ``human``: run on this runtime (an MCP session's, so that its tools read this run's records; it stays open), else on
+    a new one with the run's store. ``out``: where JSON lines go (default stdout; an MCP stdio server passes stderr).
+    """
     from .. import Gamst
+    if human is not None:
+        return await _run_pipeline(recipe, args, human, out)
+    # Every record is committed; the engine's human.inference record is made once a second instead of with every
+    # one. Not for speed (0.3 ms): each is stored, so it would halve how long a run's own records are retained.
+    async with Gamst(consent=True, sensor_inference_interval_ms=1000, **store_options(args)) as human:
+        return await _run_pipeline(recipe, args, human, out)
+
+
+async def _run_pipeline(recipe, args, human, out):
     from ..counting import MAX_SCAN, REVISION, count_events, current_instructions, is_current, newest_instructions, \
         revisions, with_state
     from ..engine import timestamp
@@ -1298,163 +1469,200 @@ async def run_pipeline(recipe, args):
                     observation.get('value'), dict) and observation['value'].get('events'):
                 committed[record['id']] = record
 
-    # Every record is committed; the engine's human.inference record is made once a second instead of with every
-    # one. Not for speed (0.3 ms): each is stored, so it would halve how long a run's own records are retained.
-    async with Gamst(consent=True, sensor_inference_interval_ms=1000, **store_options(args)) as human:
-        stored = [record for capability in wanted for record in human.store.query(
-            'local-user', kind='observation.signal', limit=MAX_SCAN, registered_only=True, capability_id=capability)]
-        earlier = {record['id'] for record in stored}   # a store file may hold other runs
-        models = await choose_models(recipe, args)      # before the Pipeline: measured modules are built apart
-        if models:
-            print(json.dumps(dict(model_choice=models)), file=sys.stderr, flush=True)
-            changed = {entry['module']: entry['chosen'] for entry in models if entry['chosen'] != entry['model']}
-            if changed:
-                recipe = with_candidates(recipe, changed)
-            report['model_choice'] = models
-        pipeline = await build_pipeline(recipe, args, human)
-        if models:
-            pipeline.notes['model_choice'] = models
-        report['timing'] = timing(args)
-        choice = await choose_pose(recipe, args, pipeline)
-        if choice is not None:
-            print(json.dumps(dict(pose_choice={key: choice[key] for key in choice if key != 'measured'})),
-                  file=sys.stderr, flush=True)
-            if choice['chosen'] != choice['model']:
-                await pipeline.close()
-                recipe = with_pose(recipe, choice['chosen'])
-                pipeline = await build_pipeline(recipe, args, human)
-            report['pose_choice'] = choice
-            pipeline.notes['pose_choice'] = choice
-        if recipe.get('chosen'):
-            report['variant'] = recipe['chosen']
-            pipeline.notes['variant'] = recipe['chosen']
-        pipeline.notes['timing'] = report['timing']
-        view, idle, live, warned = None, None, None, dict(at=0., seen=set())
-        pipeline.notify = lambda text: print(text, file=sys.stderr, flush=True)
-
-        def added(capability):      # an instruction added a counting module
-            wanted.add(capability)
-            if capability not in recipe['records']:
-                recipe['records'].append(capability)
-            if view is not None:
-                view.capabilities = tuple(dict.fromkeys((*view.capabilities, capability)))
-
-        try:
-            human.instructions = Instructions(recipe, args, pipeline, folders=getattr(args, 'clips', None) or (),
-                                              proposals=getattr(args, 'proposals', None), on_capability=added)
-            if getattr(args, 'serve', None):
-                live = _LiveMCP(human, args.serve, getattr(args, 'proposals', None))
-                await live.start()
-            view = _view_class(recipe['view'])(pipeline, headless=args.headless,
-                                               capabilities=recipe.get('records', ()))
-        except BaseException:
-            if live is not None:
-                await live.close()
+    stored = [record for capability in wanted for record in human.store.query(
+        'local-user', kind='observation.signal', limit=MAX_SCAN, registered_only=True, capability_id=capability)]
+    earlier = {record['id'] for record in stored}   # a store file may hold other runs
+    from ..resources import apply as budget
+    from .choices import resources as resolve_resources
+    # what of this machine the run may take, before any worker starts (gamst/resources.py): a flag, else the recipe's
+    # "resources", else what is set
+    wanted_budget, budget_choice = resolve_resources(recipe, dict(cpu_share=getattr(args, 'cpu_share', None),
+                                                                  nice=getattr(args, 'nice', None),
+                                                                  l2_nice=getattr(args, 'l2_nice', None)))
+    try:
+        report['resources'] = budget(**{key: wanted_budget[key] for key in ('cpu_share', 'nice', 'l2_nice')})
+    except ValueError as error:
+        raise SystemExit(f'budget: {error}') from None
+    # every choice resolved for this run, with who decided and why (gamst/recipes/choices.py)
+    resolved = [dict(choice) for choice in recipe.get('resolved', ())] + [budget_choice]
+    report['resolved'] = resolved
+    report['refinements'] = [dict(item) for item in recipe.get('refinements', ())]    # gamst/rules/refinements/
+    if recipe.get('identity'):
+        report['identity'] = recipe['identity']
+    models = await choose_models(recipe, args)      # before the Pipeline: measured modules are built apart
+    if models:
+        print(json.dumps(dict(model_choice=models)), file=sys.stderr, flush=True)
+        changed = {entry['module']: entry['chosen'] for entry in models if entry['chosen'] != entry['model']}
+        if changed:
+            recipe = with_candidates(recipe, changed)
+        report['model_choice'] = models
+    pipeline = await build_pipeline(recipe, args, human)
+    if models:
+        pipeline.notes['model_choice'] = models
+    report['timing'] = timing(args)
+    choice = await choose_pose(recipe, args, pipeline)
+    if choice is not None:
+        print(json.dumps(dict(pose_choice={key: choice[key] for key in choice if key != 'measured'})),
+              file=sys.stderr, flush=True)
+        if choice['chosen'] != choice['model']:
             await pipeline.close()
-            raise
+            # a pose model without upstream boxes: who each person is goes back to the lanes (--identity lanes)
+            recipe = with_pose(recipe.get('lanes_recipe') or recipe, choice['chosen'])
+            if report.pop('identity', None):
+                report['identity'] = 'lanes'
+                for item in resolved:
+                    if item['choice'] == 'identity':
+                        item.update(chose='lanes', by='pose fallback',
+                                    why=f"{choice['chosen']} crops no upstream boxes: each pose lane binds")
+            pipeline = await build_pipeline(recipe, args, human)
+        report['pose_choice'] = choice
+        pipeline.notes['pose_choice'] = choice
+    if recipe.get('chosen'):
+        report['variant'] = recipe['chosen']
+        pipeline.notes['variant'] = recipe['chosen']
+    pipeline.notes['timing'] = report['timing']
+    devices = pipeline.notes.get('devices') or {}
+    for item in resolved:       # what really started, once the workers are up (a profile device wins over the plan)
+        face = devices.get('vision.face_identity')
+        if item['choice'] == 'identity_device' and face:
+            item.update(chose=face['device'] + (f"/{face['compute_units']}" if face.get('compute_units') else ''),
+                        by=face.get('chosen') or item['by'])
+    pipeline.notes['resolved'] = resolved
+    pipeline.notes['refinements'] = report['refinements']
+    view, idle, live, warned = None, None, None, dict(at=0., seen=set())
+    pipeline.notify = lambda text: print(text, file=sys.stderr, flush=True)
 
-        async def on_frame(input_id, frame, records):
-            started = frame.timestamp_ms - (
-                round(1000 * len(frame.data) / frame.sample_rate) if frame.sample_rate else 0)
-            if len(inputs) > 1:     # the run starts with the input that starts first
-                if not report['input_frames'][input_id]:
-                    report['start_ms'] = min(started, report.get('start_ms', started))
-                report['input_frames'][input_id] += 1
-            if 'start_ms' not in report and getattr(args, 'realtime', None):
-                # replayed at its pace on the recording's own clock: knowledge time - this = capture clock
-                report.update(realtime=args.realtime, clock_shift_ms=timestamp() - frame.timestamp_ms)
-            report.setdefault('start_ms', started)
-            report['frames'] += input_id == first
-            keep(records)
-            if time.monotonic() - warned['at'] > 5:
-                warned['at'] = time.monotonic()
-                for warning in pipeline.warnings():
-                    if (warning['lane'], warning['input']) not in warned['seen']:
-                        warned['seen'].add((warning['lane'], warning['input']))
-                        print(f"warning: {warning['text']}", file=sys.stderr, flush=True)
-            shown = await view.update(input_id, frame, records)
-            if len(inputs) > 1 and args_frames and report['input_frames'][counted] >= args_frames:
-                return False
-            return shown
+    def added(capability):      # an instruction added a counting module
+        wanted.add(capability)
+        if capability not in recipe['records']:
+            recipe['records'].append(capability)
+        if view is not None:
+            view.capabilities = tuple(dict.fromkeys((*view.capabilities, capability)))
 
-        if callable(getattr(view, 'idle', None)):
-            idle = asyncio.create_task(view.idle())  # an interactive view stays drawn between frames
-        try:
-            began = time.monotonic()
-            keep(await pipeline.run(on_frame=on_frame, stop_on_failure=bool(getattr(args, 'stop_on_failure', False))) or [])
-            report['run_s'] = round(time.monotonic() - began, 2)   # the run itself: models were loaded before
-            now = timestamp()
-            for capability in wanted:   # plus the records of modules that commit their own
-                keep(human.store.query('local-user', report.get('start_ms', 0), now, 'observation.signal',
-                                       limit=MAX_SCAN, registered_only=True, capability_id=capability))
-            report['counts'], report['events'], report['lost'] = {}, {}, {}
-            rows = sorted(committed.values(), key=lambda record: record['timestamp_ms'])
-            for capability in recipe.get('records', ()):
-                own = [row for row in rows if row['observation']['capability']['id'] == capability]
-                changes = [change for _, change in human.instruction_changes() if change['start_ms'] >= report.get('start_ms', 0)]
-                counted = count_events(own, group_by='@event', max_evidence=100, current=current_instructions(
-                    [change for change in changes if capability in change['capabilities']]))
-                report['counts'][capability] = counted['groups']
-                if counted.get('other_instructions'):   # what was looked for before: never added to the count
-                    report.setdefault('other_instructions', {})[capability] = counted['other_instructions']
-                report['events'][capability] = [item['event'] for item in counted['evidence']]
-                if counted.get('states'):   # provisional + final are counted; revoked ones are not
-                    report.setdefault('states', {})[capability] = counted.get('group_states') or counted['states']
-                    report.setdefault('event_states', {})[capability] = event_states(
-                        own, human.store.known_times([row['id'] for row in own]), paced=bool(report.get('paced')))
-                    report['decision_clock'] = 'capture (paced as live: knowledge time)' if report.get('paced') else \
-                        'capture (record time: the run was not paced, knowledge times are on another clock)'
-                elif (report.get('paced') or 'clock_shift_ms' in report) and counted['groups']:   # when each was known
-                    report.setdefault('event_states', {})[capability] = event_states(
-                        own, human.store.known_times([row['id'] for row in own]), paced=True,
-                        events=set(counted['groups']) - {'exemplar.ended'})
-                    report['decision_clock'] = 'capture (paced as live: knowledge time)'
-                report['lost'][capability] = pipeline.lost(capability)
-            # Complete: no frame the count depends on was lost, failed or captured while a module was off.
-            report['complete'] = not any(lost['gaps'] for lost in report['lost'].values())
-            report['failures'], optional = pipeline.failures(), {key for key, item in pipeline.modules.items() if item['optional']}
-            if any(item.get('module') not in optional for item in report['failures']):
-                report['complete'] = False
-            report['warnings'] = pipeline.warnings()
-            report['mode'] = pipeline.mode            # gamst.counting; an instruction may have switched it
-            if pipeline.mode_changes:
-                report['mode_changes'] = [dict(item) for item in pipeline.mode_changes]
-            if human.instruction_changes():
-                report['instruction_changes'] = [change for _, change in human.instruction_changes()]
-            if truth:
-                from ..scoring import score
-                own = [row for row in rows if row['observation']['capability']['id'] == truth['capability']]
-                newest = newest_instructions(own, current_instructions(
-                    [change for _, change in human.instruction_changes() if truth['capability'] in change['capabilities']]))
-                found = [event for row in own for event in row['observation']['value']['events']
-                         if is_current(event, newest) and event.get('event') != REVISION]
-                revised = revisions(own)
-                current = [event for event in (with_state(item, revised) for item in found)
-                           if event.get('state') not in ('revoked', 'uncertain')]
-                report['score'] = dict(score(truth, current, start_ms=report.get('start_ms', 0)),
-                                       complete=not pipeline.lost(truth['capability'])['gaps'])
-                if revised or any('state' in event for event in found):     # what was counted at once, before revisions
-                    report['score_provisional'] = score(truth, [event for event in found if 'replaces' not in event],
-                                                        start_ms=report.get('start_ms', 0))
-            if any(PARTS[item['use']].transcribes or item['use'] == 'prosody' for item in recipe['modules']):
-                report['speaker'] = 'enrolled' if speaker_bound(recipe['modules']) else 'not_bound'
-                if getattr(args, 'voice_quality', None):    # how self-consistent the voice reference is
-                    report['voice_quality'] = args.voice_quality      # (gamst/voice_quality.py)
-            report['pipeline'] = pipeline.status()
-            report['errors'] = {name: item['last_error'] for name, item in report['pipeline']['modules'].items()
-                                if item['errors']}
-        finally:
-            if idle is not None:
-                idle.cancel()
-            view.close()
-            if live is not None:
-                await live.close()
-            await pipeline.close()
+    try:
+        human.instructions = Instructions(recipe, args, pipeline, folders=getattr(args, 'clips', None) or (),
+                                          proposals=getattr(args, 'proposals', None), on_capability=added)
+        if getattr(args, 'serve', None):
+            live = _LiveMCP(human, args.serve, getattr(args, 'proposals', None))
+            await live.start()
+        view = _view_class(recipe['view'])(pipeline, headless=args.headless,
+                                           capabilities=recipe.get('records', ()))
+        view.out = out
+    except BaseException:
+        if live is not None:
+            await live.close()
+        await pipeline.close()
+        raise
+
+    async def on_frame(input_id, frame, records):
+        started = frame.timestamp_ms - (
+            round(1000 * len(frame.data) / frame.sample_rate) if frame.sample_rate else 0)
+        if len(inputs) > 1:     # the run starts with the input that starts first
+            if not report['input_frames'][input_id]:
+                report['start_ms'] = min(started, report.get('start_ms', started))
+            report['input_frames'][input_id] += 1
+        if 'start_ms' not in report and getattr(args, 'realtime', None):
+            # replayed at its pace on the recording's own clock: knowledge time - this = capture clock
+            report.update(realtime=args.realtime, clock_shift_ms=timestamp() - frame.timestamp_ms)
+        report.setdefault('start_ms', started)
+        report['frames'] += input_id == first
+        keep(records)
+        if time.monotonic() - warned['at'] > 5:
+            warned['at'] = time.monotonic()
+            for warning in pipeline.warnings():
+                if (warning['lane'], warning['input']) not in warned['seen']:
+                    warned['seen'].add((warning['lane'], warning['input']))
+                    print(f"warning: {warning['text']}", file=sys.stderr, flush=True)
+        shown = await view.update(input_id, frame, records)
+        if len(inputs) > 1 and args_frames and report['input_frames'][counted] >= args_frames:
+            return False
+        return shown
+
+    if callable(getattr(view, 'idle', None)):
+        idle = asyncio.create_task(view.idle())  # an interactive view stays drawn between frames
+    try:
+        began = time.monotonic()
+        keep(await pipeline.run(on_frame=on_frame, stop_on_failure=bool(getattr(args, 'stop_on_failure', False))) or [])
+        report['run_s'] = round(time.monotonic() - began, 2)   # the run itself: models were loaded before
+        now = timestamp()
+        for capability in wanted:   # plus the records of modules that commit their own
+            keep(human.store.query('local-user', report.get('start_ms', 0), now, 'observation.signal',
+                                   limit=MAX_SCAN, registered_only=True, capability_id=capability))
+        report['counts'], report['events'], report['lost'] = {}, {}, {}
+        rows = sorted(committed.values(), key=lambda record: record['timestamp_ms'])
+        for capability in recipe.get('records', ()):
+            own = [row for row in rows if row['observation']['capability']['id'] == capability]
+            changes = [change for _, change in human.instruction_changes() if change['start_ms'] >= report.get('start_ms', 0)]
+            counted = count_events(own, group_by='@event', max_evidence=100, current=current_instructions(
+                [change for change in changes if capability in change['capabilities']]))
+            report['counts'][capability] = counted['groups']
+            if counted.get('other_instructions'):   # what was looked for before: never added to the count
+                report.setdefault('other_instructions', {})[capability] = counted['other_instructions']
+            report['events'][capability] = [item['event'] for item in counted['evidence']]
+            if counted.get('states'):   # provisional + final are counted; revoked ones are not
+                report.setdefault('states', {})[capability] = counted.get('group_states') or counted['states']
+                report.setdefault('event_states', {})[capability] = event_states(
+                    own, human.store.known_times([row['id'] for row in own]), paced=bool(report.get('paced')))
+                report['decision_clock'] = 'capture (paced as live: knowledge time)' if report.get('paced') else \
+                    'capture (record time: the run was not paced, knowledge times are on another clock)'
+            elif (report.get('paced') or 'clock_shift_ms' in report) and counted['groups']:   # when each was known
+                report.setdefault('event_states', {})[capability] = event_states(
+                    own, human.store.known_times([row['id'] for row in own]), paced=True,
+                    events=set(counted['groups']) - {'exemplar.ended'})
+                report['decision_clock'] = 'capture (paced as live: knowledge time)'
+            report['lost'][capability] = pipeline.lost(capability)
+        # Complete: no frame the count depends on was lost, failed or captured while a module was off.
+        report['complete'] = not any(lost['gaps'] for lost in report['lost'].values())
+        report['failures'], optional = pipeline.failures(), {key for key, item in pipeline.modules.items() if item['optional']}
+        if any(item.get('module') not in optional for item in report['failures']):
+            report['complete'] = False
+        report['warnings'] = pipeline.warnings()
+        built = (getattr(pipeline, 'recipe_context', None) or {}).get('notes') or {}
+        if built:       # what a module left out while it was built (e.g. appearance off: its model is not set up)
+            report['setup_notes'] = dict(built)
+        devices = (getattr(pipeline, 'notes', None) or {}).get('devices')
+        if devices:     # where each model ran and why (perception_parts.identity_device)
+            report['devices'] = {role: dict(value) for role, value in devices.items()}
+        report['mode'] = pipeline.mode            # gamst.counting; an instruction may have switched it
+        if pipeline.mode_changes:
+            report['mode_changes'] = [dict(item) for item in pipeline.mode_changes]
+        if human.instruction_changes():
+            report['instruction_changes'] = [change for _, change in human.instruction_changes()]
+        if truth:
+            from ..scoring import score
+            own = [row for row in rows if row['observation']['capability']['id'] == truth['capability']]
+            newest = newest_instructions(own, current_instructions(
+                [change for _, change in human.instruction_changes() if truth['capability'] in change['capabilities']]))
+            found = [event for row in own for event in row['observation']['value']['events']
+                     if is_current(event, newest) and event.get('event') != REVISION]
+            revised = revisions(own)
+            current = [event for event in (with_state(item, revised) for item in found)
+                       if event.get('state') not in ('revoked', 'uncertain')]
+            report['score'] = dict(score(truth, current, start_ms=report.get('start_ms', 0)),
+                                   complete=not pipeline.lost(truth['capability'])['gaps'])
+            if revised or any('state' in event for event in found):     # what was counted at once, before revisions
+                report['score_provisional'] = score(truth, [event for event in found if 'replaces' not in event],
+                                                    start_ms=report.get('start_ms', 0))
+        if any(PARTS[item['use']].transcribes or item['use'] == 'prosody' for item in recipe['modules']):
+            report['speaker'] = 'enrolled' if speaker_bound(recipe['modules']) else 'not_bound'
+            if getattr(args, 'voice_quality', None):    # how self-consistent the voice reference is
+                report['voice_quality'] = args.voice_quality      # (gamst/voice_quality.py)
+        report['pipeline'] = pipeline.status()
+        report['resources'] = report['pipeline'].get('resources', report.get('resources'))
+        report['errors'] = {name: item['last_error'] for name, item in report['pipeline']['modules'].items()
+                            if item['errors']}
+    finally:
+        if idle is not None:
+            idle.cancel()
+        view.close()
+        if live is not None:
+            await live.close()
+        await pipeline.close()
     print(json.dumps({key: report[key] for key in ('recipe', 'mode', 'frames', 'input_frames', 'speaker', 'counts', 'other_instructions', 'complete', 'lost',
-                                                   'states', 'failures', 'warnings', 'errors', 'score', 'score_provisional')
+                                                   'states', 'failures', 'warnings', 'setup_notes', 'errors', 'score', 'score_provisional')
                       if key in report and (key not in ('lost', 'errors', 'failures', 'warnings', 'mode') or key == 'lost' and not report['complete']
                                             or key == 'mode' and report[key] != 'count' or key not in ('lost', 'mode') and report[key])},
-                     ensure_ascii=False), flush=True)
+                     ensure_ascii=False), file=out, flush=True)
     if getattr(args, 'report', None):
         Path(args.report).write_text(json.dumps(report, ensure_ascii=False, indent=2))
     failed = [item for item in report['failures'] if 'input' in item]
@@ -1526,6 +1734,8 @@ async def enroll(recipe, args):
         if len(values) > 1:
             raise SystemExit(f'--kind {kind} reads one --{name}')
         setattr(args, name, values[0] if values else None)
+    if kind == 'person' and getattr(args, 'image', None) and (args.video or args.camera is not None or args.take):
+        raise SystemExit('--kind person reads photos (--image) or one video or camera window, not both')
     args.start = args.start or 0.
     if args.seconds is None:     # a voice needs speech: a whole recording (bounded), or 20 s of a microphone
         args.seconds = 1.5 if kind != 'voice' else 15. if getattr(args, 'main_speaker', False) else \
@@ -1582,10 +1792,24 @@ def _module_options(parser):
                         help='the vision.pose candidate that counts (person-action-count: rtmw.l_384x288 by default; '
                              'e.g. mediapipe.pose_full, mediapipe.pose_heavy); the part that builds it replaces the '
                              'recipe\'s, joints are read its way')
+    parser.add_argument('--identity', choices=('auto',) + IDENTITY, default=None,
+                        help='where who each person is is decided (person-action-count): auto (default: by timing, '
+                             'what measured better: post -> lanes, realtime -> upstream; gamst/recipes/choices.py), '
+                             'upstream (one person-track lane per input, before the pose lane; every pose lane, L1 and '
+                             'L2, crops its boxes and keeps its tracks) or lanes (each pose lane detects, tracks and '
+                             'binds, an L2 interval takes over by box overlap); also --set person_binding.identity=...')
+    parser.add_argument('--cpu-share', type=float, metavar='SHARE',
+                        help='share of the CPU cores (0..1] GAMST\'s CPU model workers may use together (default 1: no '
+                             'limit); see gamst/resources.py')
+    parser.add_argument('--nice', type=int, metavar='N', help='OS priority (nice 0..20) of every model worker (default 0)')
+    parser.add_argument('--l2-nice', type=int, metavar='N',
+                        help='OS priority (nice 0..20) of L2 workers, which only run while a lane is behind (default 10)')
     parser.add_argument('--set', dest='settings', action='append', default=[], metavar='MODULE.KEY=VALUE',
                         help='one setting of a module item (VALUE is JSON, else text), e.g. pose.delegate=gpu, '
                              'pose.batch=4 (frames per pose call), pose.device=cpu, pose.sample=newest (a lane that skips to the '
-                             'newest frame while busy; not the default: every frame is counted)')
+                             'newest frame while busy; not the default: every frame is counted), person_binding.identity=lanes|upstream '
+                             '(who each person is; default auto, by timing), person_binding.exclusive=true (one person '
+                             'on one track at a time; default false, decision 74), person_binding.device=cpu')
 
 
 def _asr_options(parser, consent=True):
@@ -1659,6 +1883,8 @@ def _movement_options(parser):
     """What a run and a search need to know the movement and the person."""
     parser.add_argument('--exemplar', help='movement JSON from gamst recipe enroll')
     parser.add_argument('--person', help='person JSON from gamst recipe enroll --kind person')
+    parser.add_argument('--who', metavar='NAME', help='count the movement for this enrolled person only (needs --person '
+                        'with that name; refused without a checked few-shot reference)')
     parser.add_argument('--voice', help='voice JSON from gamst recipe enroll --kind voice')
     parser.add_argument('--voice-wav', help="the enrolled person's clip, for separation models only")
     parser.add_argument('--speaker-threshold', type=float, help='cosine score that counts as the enrolled voice')
@@ -1761,7 +1987,8 @@ def _max_rev_s(args):
     return args.max_rpm / 60 if getattr(args, 'max_rpm', None) else getattr(args, 'max_rev_s', None)
 
 
-def main(argv=None):
+def _parser():
+    """(parser, its subcommands) of ``gamst recipe``."""
     parser = argparse.ArgumentParser(prog='gamst recipe', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     actions = parser.add_subparsers(dest='action', required=True)
@@ -1797,9 +2024,21 @@ def main(argv=None):
     learn.add_argument('--start', type=float, help='seconds into the input where the demonstration starts')
     learn.add_argument('--seconds', type=float, help='length of the demonstration (a file: all of it; live: 1.5; a voice: 20 live, up to 300 of a file)')
     learn.add_argument('--mode', choices=['hold', 'sequence'], help="hold: one pose; sequence: a movement")
-    learn.add_argument('--name', help='label of the movement in its records (default: the text)')
+    learn.add_argument('--name', help="label of the movement in its records (default: the text); --kind person: the "
+                       "person's name in who (default: the file name)")
     learn.add_argument('--text', help='the movement in words: with --proposals or --rule')
-    learn.add_argument('--rule', metavar='FILE', help='a rule as JSON (gamst/providers/movement_rule.py)')
+    learn.add_argument('--rule', metavar='FILE', help='a rule as JSON (gamst/providers/movement_rule.py); with --video clips '
+                       'the rule is the skeleton, the clips set its numbers and are compared as well')
+    learn.add_argument('--combine', choices=['all', 'any'],
+                       help="a rule with clips: 'all' counts what both the rule and an example say, 'any' what either says "
+                            '(default: by the run\'s mode, count = all, search = any)')
+    learn.add_argument('--from-who', metavar='NAME',
+                       help='example clips: learn each clip from the person the binding names NAME (needs --person); '
+                            'or name a point per clip, --video FILE@START-END@X,Y (x, y in 0..1 of the frame); '
+                            'default: the largest visible person')
+    learn.add_argument('--person', help='--from-who: the enrolled person file (gamst recipe enroll --kind person)')
+    learn.add_argument('--keep-rule-numbers', action='store_true',
+                       help='a rule with clips: keep the numbers of the rule as written (the clips are compared only)')
     learn.add_argument('--proposals', metavar='FILE', help='use the confirmed (and rejected) proposals of --text')
     learn.add_argument('--proposal', action='append', default=[], metavar='ID', help='only this proposal; repeat it')
     learn.add_argument('--no-confirm', action='store_true',
@@ -1808,6 +2047,10 @@ def main(argv=None):
                        help='voice / person: save embeddings only (needs --consent); terms: the words said in example '
                             'clips, proposed first and saved when confirmed')
     learn.add_argument('--consent', help='who consented to being enrolled, and to what')
+    learn.add_argument('--image', action='append', default=[], metavar='FILE',
+                       help='--kind person: a photo of the person (exactly one person in it); repeat it')
+    learn.add_argument('--voice-file', metavar='FILE',
+                       help='--kind person: a voice of gamst recipe enroll --kind voice to keep in the person reference')
     learn.add_argument('--main-speaker', action='store_true',
                        help='--kind voice without a marked range: enroll the speaker who speaks alone longest in the '
                             'window (default the first 15 s), by pyannoteAI Precision-3 (needs --allow-remote-diarization)')
@@ -1902,11 +2145,27 @@ def main(argv=None):
     takes.add_argument('--all-throws', action='store_true',
                        help='count every throw of a take, one process per take (default: the best-named throw, '
                             'models kept loaded)')
+    return parser, actions
+
+
+def main(argv=None):
+    parser, actions = _parser()
     given = sys.argv[1:] if argv is None else list(argv)
     if given[:1] == ['bench']:       # its own options; the rest goes to each run
         from .bench import main as bench
         return bench(given[1:])
+    if given[:1] == ['compose']:     # a structured request in, a recipe out (gamst/recipes/compose.py)
+        from .compose import main as compose
+        return compose(given[1:])
+    if given[:1] == ['hud']:         # the live HUD with its setup step first (gamst/hud_setup.py)
+        from ..hud_setup import main as hud
+        return hud(given[1:])
     actions.add_parser('bench', help='one recipe on several owner clips, paced as live, one table (gamst/recipes/bench.py)')
+    actions.add_parser('compose', help='compose a recipe from a structured request (inputs, who, what, mode, timing): '
+                                       'gamst recipe compose REQUEST.json [--out FILE] [--start] (gamst/recipes/compose.py)')
+    actions.add_parser('hud', help='the live window with a setup step first: input, who (text + photos), what (action '
+                                   'text, clips trimmed in the window, words), mode, timing; Start composes and runs it '
+                                   '(gamst/hud_setup.py)')
     args = parser.parse_args(argv)
     if getattr(args, 'all_throws', False):
         args.fast = False
@@ -1925,15 +2184,11 @@ def main(argv=None):
         return getattr(movement, args.action)(args)
     if args.action == 'stacks':
         return print(json.dumps(stacks_table(args.recipe), indent=2, ensure_ascii=False))
-    variants = dict(stack=getattr(args, 'stack', None), sport=getattr(args, 'sport', None))
-    if args.action in ('run', 'enroll', 'find'):
-        variants['timing'] = timing(args)
-    elif args.action == 'setup' and stack_names(read_recipe(args.recipe)[1]):
+    if args.action == 'setup' and stack_names(read_recipe(args.recipe)[1]):
         # Both timing variants of the stack (or the one named), and the realtime fallbacks a start benchmark may pick;
         # setup skips what an earlier pass installed.
         for each in [args.timing] if getattr(args, 'timing', None) else TIMINGS:
-            each_recipe = _transformed(load(args.recipe, getattr(args, 'include', ()), getattr(args, 'exclude', ()),
-                                            getattr(args, 'with_roles', ()), None, **variants, timing=each), args)
+            each_recipe = _customised(parser, args, timing_=each)
             passes = [each_recipe]
             if each == 'realtime':      # what a start benchmark may switch to must be set up too
                 fallbacks = {item['name']: item['choose']['fallback'] for item in each_recipe['modules']
@@ -1948,23 +2203,7 @@ def main(argv=None):
                 setup(one, models=args.models, dry_run=args.dry_run, prefix=args.prefix, profile=args.profile,
                       isolation=args.isolation)
         return
-    else:
-        variants['timing'] = getattr(args, 'timing', None)
-    recipe = load(args.recipe, getattr(args, 'include', ()), getattr(args, 'exclude', ()), getattr(args, 'with_roles', ()),
-                  _kept(args) if args.action == 'run' else None, **variants)
-    recipe = _transformed(recipe, args)
-    if getattr(args, 'timing', None) == 'realtime' and not getattr(args, 'realtime', None) and \
-            not any(name in LIVE for name in _given(args)):
-        args.as_live = True        # a file counted in realtime: given at its own pace, as a camera would
-    if getattr(args, 'exemplar', None):
-        recipe = with_pre_roll(recipe, args.exemplar)
-    if len(recipe['inputs']) == 1 and args.action in ('run', 'enroll', 'find') and len(_given(args)) > 1:
-        unread = [name for name in _given(args) if name not in recipe['inputs'][0]['sources']]
-        if unread and len(read_recipe(args.recipe)[1]['inputs']) > 1:
-            raise SystemExit(_unread(recipe, unread[0]))
-        parser.error(' and '.join('--' + name for name in _given(args)) + f": {recipe['name']} reads one source")
-    if args.action == 'enroll' and not args.out and args.kind != 'terms':
-        parser.error('the following arguments are required: --out')
+    recipe = _customised(parser, args)
     if args.action in ('find', 'propose'):
         from . import movement
         return asyncio.run(getattr(movement, args.action)(recipe, args))
@@ -1982,15 +2221,69 @@ def main(argv=None):
     elif args.action == 'enroll':
         return asyncio.run(enroll(recipe, args))
     else:
-        args.max_rev_s = _max_rev_s(args)
-        verdict = check(recipe, fps=_source_fps(args), max_rev_s=args.max_rev_s, symmetry=args.symmetry,
-                        max_reps_s=args.max_reps_s)
-        if verdict.get('ok') is False:
-            raise SystemExit('; '.join(verdict['problems']))
-        print(json.dumps(dict(recipe=recipe['name'], sampling=verdict)), flush=True)
+        _sampled_ok(recipe, args)
         from . import voice_sample
         args.voice_sample = asyncio.run(voice_sample.prepare(recipe, args))
         try:
             return asyncio.run(run_pipeline(recipe, args))
         finally:
             voice_sample.cleanup(args)
+
+
+def _sampled_ok(recipe, args, out=None):
+    """A run's sampling verdict for its source, printed; refused when the frame rate is below the limit."""
+    args.max_rev_s = _max_rev_s(args)
+    verdict = check(recipe, fps=_source_fps(args), max_rev_s=args.max_rev_s, symmetry=args.symmetry,
+                    max_reps_s=args.max_reps_s)
+    if verdict.get('ok') is False:
+        raise SystemExit('; '.join(verdict['problems']))
+    print(json.dumps(dict(recipe=recipe['name'], sampling=verdict)), file=out, flush=True)
+
+
+def prepare_run(argv, *, out=None):
+    """(recipe, args) of ``gamst recipe run`` arguments (``argv`` starts with the recipe), checked as the command checks
+    them; nothing is opened or run. ``out``: where the sampling verdict is printed (default stdout)."""
+    parser, _ = _parser()
+    args = parser.parse_args(['run', *argv])
+    recipe = _customised(parser, args)
+    _sampled_ok(recipe, args, out)
+    return recipe, args
+
+
+def _customised(parser, args, timing_=None):
+    """The recipe an action names, with what its options choose: parts left out or added, models, settings, timing;
+    its stack, sport and timing variant (:func:`variant`; ``timing_``: this timing instead of the options')."""
+    variants = dict(stack=getattr(args, 'stack', None), sport=getattr(args, 'sport', None),
+                    timing=timing_ or (timing(args) if args.action in ('run', 'enroll', 'find')
+                                       else getattr(args, 'timing', None)))
+    if args.action in ('run', 'find'):     # an optional person or voice not given: the parts that need it stay out
+        args.exclude = [*getattr(args, 'exclude', ()), *not_given(read_recipe(args.recipe)[1], args,
+                                                                  getattr(args, 'include', ()))]
+    recipe = load(args.recipe, getattr(args, 'include', ()), getattr(args, 'exclude', ()), getattr(args, 'with_roles', ()),
+                  _kept(args) if args.action == 'run' else None, **variants)
+    if getattr(args, 'asr', None):
+        recipe = with_asr(recipe, args.asr)
+    if getattr(args, 'pose', None):
+        recipe = with_pose(recipe, args.pose)
+    from ..rules.refinements import split_settings
+    plain, refine_settings = split_settings(getattr(args, 'settings', None))     # refine.<id>...: rule refinements
+    if plain:
+        recipe = with_settings(recipe, plain)
+    if args.action == 'run':        # how it runs here and now: who each person is (by timing), device, refinements
+        from .choices import resolve
+        recipe = resolve(recipe, timing(args), identity=getattr(args, 'identity', None),
+                         refine_settings=[*(recipe.get('refine') or ()), *refine_settings],
+                         movement=getattr(args, 'exemplar', None))
+    if getattr(args, 'timing', None) == 'realtime' and not getattr(args, 'realtime', None) and \
+            not any(name in LIVE for name in _given(args)):
+        args.as_live = True        # a file counted in realtime: given at its own pace, as a camera would
+    if getattr(args, 'exemplar', None):
+        recipe = with_pre_roll(recipe, args.exemplar)
+    if len(recipe['inputs']) == 1 and args.action in ('run', 'enroll', 'find') and len(_given(args)) > 1:
+        unread = [name for name in _given(args) if name not in recipe['inputs'][0]['sources']]
+        if unread and len(read_recipe(args.recipe)[1]['inputs']) > 1:
+            raise SystemExit(_unread(recipe, unread[0]))
+        parser.error(' and '.join('--' + name for name in _given(args)) + f": {recipe['name']} reads one source")
+    if args.action == 'enroll' and not args.out and args.kind != 'terms':
+        parser.error('the following arguments are required: --out')
+    return recipe

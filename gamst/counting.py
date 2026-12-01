@@ -44,6 +44,7 @@ from .revisions import depends_on
 MAX_SCAN = 20000
 GAP_CAPABILITY = 'pipeline.gaps'   # records of gamst.pipeline: captured frames that never reached a module
 INSTRUCTION_CAPABILITY = 'pipeline.instructions'    # records of gamst.pipeline: other words or another movement
+INPUT_CAPABILITY = 'pipeline.inputs'    # records of gamst.pipeline: where each input of a run began (its first frame)
 IDENTITY = ('reference_id', 'reference_revision')
 REVISION = 'event.revision'        # marks an earlier event (``revises``: its ``event_id``) final or revoked
 STATES = ('heard', 'provisional', 'final', 'revoked', 'uncertain')
@@ -266,7 +267,7 @@ def event_rows(records, *, capability=None, event=None):
     """One row per event of stored records (oldest first), as plain data.
 
     An event's own fields follow the record's capability, capture time and IDs. A match and its end are one
-    row: ``exemplar.ended`` gives its ``exemplar.matched`` row (same capability, reference and start) the final
+    row: ``exemplar.ended`` gives its ``exemplar.matched`` row (same capability, reference, track and start) the final
     ``end_ms`` and ``best_distance``. Events with raw or private fields are left out, never renamed. An event with a
     revision state has its current one (``state``, ``revised_by``); the revisions are rows too.
     """
@@ -290,8 +291,9 @@ def event_rows(records, *, capability=None, event=None):
             if kind != REVISION:
                 item = with_state(item, revised)
             family, _, phase = str(kind).rpartition('.')
+            # the track too: two tracks can start a match on the same frame (관제탑 post: 2 cases)
             key = (record.get('subject_id'), name, family, item.get('reference'), item.get('reference_id'),
-                   item.get('reference_revision'), item.get('start_ms'))
+                   item.get('reference_revision'), item.get('track_id'), item.get('start_ms'))
             if phase == 'ended' and key in open_matches:
                 row = open_matches.pop(key)
                 for field in ('end_ms', 'best_distance', 'cut', 'gap_frames'):

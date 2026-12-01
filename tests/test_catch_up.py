@@ -132,6 +132,9 @@ class CatchUpTest(unittest.TestCase):
         self.assertEqual(sorted(steady, key=lambda word: int(word[1:])), [f'w{index}' for index in range(60) if pattern(index)])
         self.assertGreaterEqual(asr['catch_up']['skips'], 2)          # it fell behind more than once
         self.assertEqual(asr['catch_up']['done'], asr['catch_up']['skips'])
+        # every interval is counted, not only the newest 64 the report lists (counting-gaps-analysis-2026-12-01)
+        self.assertEqual(asr['catch_up']['intervals'], asr['catch_up']['done'] + asr['catch_up']['failed'])
+        self.assertEqual(len(asr['catch_up']['todos']), min(64, asr['catch_up']['intervals']))
         self.assertEqual(asr['gaps'], 0)                              # no audio was given up
         self.assertEqual(status['audio_memory']['microphone']['dropped'], 0)
         self.assertEqual(sorted(slowed, key=lambda word: int(word[1:])), sorted(steady, key=lambda word: int(word[1:])))
