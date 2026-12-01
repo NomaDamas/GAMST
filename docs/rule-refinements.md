@@ -93,8 +93,9 @@ No two of them declare a conflict; the order matters once: `pose_crop_scale` rea
   identity layout and its `{chose, by, why}`, and the pose fallback's lanes recipe are the same; every module's
   effective settings (its keys, with the parts' built-in defaults filled in) are equal. The only keys now written out
   are `exemplar.hand_min_raw_score: 3.0` and, on the upstream path only, `pose.crop_scale: 1.25`.
-- Real runs (guard, post, the default recipe, truth v2, `gamst.eval.multi_person`): 관제탑 0.871 (37/46/39), 맨까송 0.710
-  (11/15/16), Main's numbers (`docs/wrapup-2026-12-01-identity-realtime-final.md`).
+- Real runs (guard, post, the default recipe, truth v2, `gamst.eval.multi_person`, 2026-12-01): 관제탑 0.871 (37/46/39),
+  맨까송 0.710 (11/15/16), Main's numbers (`docs/wrapup-2026-12-01-identity-realtime-final.md`). Every counted event is
+  identical to Main's runs of the same settings (97 and 24 events: start, end, track, who).
 
 ### Not converted, and why
 
