@@ -27,3 +27,4 @@ matches the task before setting anything up:
 - `skills/gamst-person-action/` counts a pose or movement a person demonstrated once (no training).
 - `skills/gamst-sports/` analyses a sport (racket rallies, team possession and passes, reps and form, swings, turns,
   billiards) with a recipe per sport and a model stack (ultralytics, roboflow, sota); see docs/sports.md.
+- `skills/gamst-hardsub/` reads the burned-in subtitles of a video as timestamped lines (SRT, WebVTT, AutoRAG JSONL).

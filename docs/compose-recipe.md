@@ -23,6 +23,7 @@ piece comes back as one sentence that says what to provide. Code: `gamst/recipes
 | `what.movement` | `{text, rule}` (zero-shot: the rule is the JSON of `gamst/providers/movement_rule.py`, written by the caller from the text), `{examples, negatives}` (few-shot clips, each `{file, start_s, end_s}` or `"FILE@START-END"`), **both** (`{text, rule, examples, negatives, combine}`, owner decision 58), or `{exemplar}` (an enrolled movement file) | examples and photos are enrolled at once, into files beside the recipe |
 | `what.words` | a list of words (`re:`, `word:W`, `word:W*` allowed) or a terms file | |
 | `what.rhythm` | `{input, channel, band}`: the rate of one sensor column (`heart`, `breath`, `tremor`) | |
+| `what.subtitles` | `true` or `{region, fps}`: the burned-in subtitles of the video as timestamped lines ([hardsub.md](hardsub.md)); the run writes `NAME.srt`, `.vtt` and `.jsonl` beside the recipe | needs `inputs.video` or `inputs.camera` |
 | `mode` | `count` (default) or `search` | |
 | `timing` | `realtime` or `post`; default realtime for a camera or microphone, else post | |
 | `recipe` | a built-in recipe used as it is, or customised with `with`, `without`, `set`, `pose`, `asr` | instead of composing |
@@ -73,6 +74,7 @@ Each capability takes the lane of the built-in recipe it was measured in, so a c
 | words | every module of `person-term-count` unchanged (decision 48); without `who` the voice parts stay out | `person-term-count` |
 | semantic | `semantic`, **OFF** in every composed recipe with pictures (decision 47) | `person-action-count` |
 | sensor rhythm | `rhythm` on one column | `gamst/providers/rhythm.py` |
+| burned-in subtitles | `hardsub` (bands, change gate, PP-OCRv5 on change, lines); no semantic lane | `hardsub` |
 
 - **Pose model** (decision 38): RTMW-l 384x288. Realtime: a short benchmark at the start keeps it when live + one L2
   worker reach the input frame rate, else MediaPipe full counts and the report says so. Post: every frame, nothing late,

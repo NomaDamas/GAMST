@@ -244,7 +244,7 @@ TORCH = ("torch==2.8.0", "torchvision==0.23.0")
 # Distributions that install the same ``cv2`` files: at most one of them belongs in an environment.
 CV2_DISTRIBUTIONS = ("opencv-python", "opencv-contrib-python", "opencv-python-headless", "opencv-contrib-python-headless")
 # What a declared package pulls in by itself (from its own metadata).
-CV2_DEPENDENCY = {"mediapipe": "opencv-contrib-python", "ultralytics": "opencv-python"}
+CV2_DEPENDENCY = {"mediapipe": "opencv-contrib-python", "ultralytics": "opencv-python", "rapidocr": "opencv-python-headless"}
 # YOLOE and EfficientTAM run in one process for the after-take count (gamst.takes refine), so they share
 # one environment; both pin the same torch.
 REFINE_ENVIRONMENT = "yoloe-efficienttam"
@@ -516,6 +516,34 @@ def _rtmw():
         environment="rtmlib", python="3.11", automatic=False, config={"device": "coreml"})
 
 
+# PP-OCRv5 ONNX exports of RapidOCR 3.10.0 (its default_models.yaml names these URLs and SHA256; sizes measured on the
+# downloaded files, 2026-12-01). The Korean recogniser exists as a mobile model only (PP-OCRv5 has no Korean server
+# recogniser; PP-OCRv6's multilingual recognisers do not list Korean); the detector has a mobile and a server size.
+PPOCR_V5 = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5"
+PPOCR_KOREAN_REC = ("korean_PP-OCRv5_rec_mobile.onnx", PPOCR_V5 + "/rec/korean_PP-OCRv5_rec_mobile.onnx",
+                    "cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b", 13488748)
+PPOCR_DET = {
+    "mobile": ("ch_PP-OCRv5_det_mobile.onnx", PPOCR_V5 + "/det/ch_PP-OCRv5_det_mobile.onnx",
+               "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae", 4819576),
+    "server": ("ch_PP-OCRv5_det_server.onnx", PPOCR_V5 + "/det/ch_PP-OCRv5_det_server.onnx",
+               "0f8846b1d4bba223a2a2f9d9b44022fbc22cc019051a602b41a7fda9667e4cad", 88118768),
+}
+HARDSUB_DOC = "docs/hardsub.md"
+
+
+def _hardsub(det, verification):
+    name, url, sha, size = PPOCR_DET[det]
+    rec_name, rec_url, rec_sha, rec_size = PPOCR_KOREAN_REC
+    return _candidate(
+        f"ppocr.v5_korean_{det}", "hardsub.ppocr", ("rapidocr==3.10.0", "onnxruntime==1.23.2", "numpy>=1.24"), ("cpu",),
+        1024, 0, 200 if det == "mobile" else 300, ESTIMATED,
+        "Apache-2.0 (PaddleOCR PP-OCRv5 weights, RapidOCR code and ONNX exports)", verification,
+        (_weight(name, url, sha, size, "downloaded 2026-12-01; SHA256 equal to RapidOCR 3.10.0 default_models.yaml"),
+         _weight(rec_name, rec_url, rec_sha, rec_size,
+                 "downloaded 2026-12-01; SHA256 equal to RapidOCR 3.10.0 default_models.yaml")),
+        environment="ppocr", python="3.11", config={"language": "korean", "threads": 2})
+
+
 LIGHT_ASD_SOURCE = {"url": "https://github.com/Junhua-Liao/Light-ASD", "revision": "ed38c232de5efe0261dbd68627c0ade7cdfe14eb"}
 
 
@@ -618,6 +646,10 @@ ROLES = {
     "vision.video_segmentation": Role("vision.video_segmentation", "Promptable video object segmentation and tracking", {
         "efficienttam.ti_512": _candidate("efficienttam.ti_512", "efficienttam.tiny512", ("torch==2.8.0", "torchvision==0.23.0", "hydra-core==1.3.2", "omegaconf==2.3.0", "numpy>=1.24", "Pillow>=10", "tqdm>=4.66"), ("cpu", "mps", "cuda"), 2048, 0, 1500, ESTIMATED, "Apache-2.0 upstream code; checkpoint license requires review", "GAMST efficienttam.tiny512 loader; coin-flip refine 6 of 7 tosses within one flip of a human count (docs/halo-coin.md); trained-checkpoint quality otherwise unverified", (_weight("efficienttam_ti_512x512.pt", EFFICIENTTAM_URL, "7d4d652a465f0081391050932f45d8a66768ccc99c8ea393ce8a5927e83f3b9b", 71620052, "pinned source bytes"),), environment=REFINE_ENVIRONMENT, source=EFFICIENTTAM_SOURCE, config={"device": "cpu"}, adapter="needs a seed box of the exact capture: a stage of the flip part, or gamst.mask_tracking"),
     }, _defaults("efficienttam.ti_512"), ("vision.detect",)),
+    "vision.hardsub": Role("vision.hardsub", "Burned-in (hard) subtitles as timestamped lines: subtitle bands, a change gate, OCR on change", {
+        "ppocr.v5_korean_mobile": _hardsub("mobile", "PP-OCRv5 mobile detector + Korean mobile recogniser on the owner's clips, 2026-12-01: " + HARDSUB_DOC),
+        "ppocr.v5_korean_server": _hardsub("server", "PP-OCRv5 server detector + Korean mobile recogniser on the owner's clips, 2026-12-01: " + HARDSUB_DOC),
+    }, _defaults("ppocr.v5_korean_mobile")),
     "input.video": Role("input.video", "Camera, video file and recorded-take decoding (no model)", {
         "opencv": _candidate("opencv", None, OPENCV, ("cpu",), 128, 0, 150, ESTIMATED, "Apache-2.0", "decoder only; no model", environment="opencv"),
     }, _defaults("opencv"), kind="input"),

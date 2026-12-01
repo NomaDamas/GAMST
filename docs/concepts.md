@@ -19,6 +19,8 @@ documents and code that hold it. Links are relative to this folder (`docs/`); co
 8. **정답과 평가.** 사장님이 손으로 만든 정답(`ground-truth/2026-11-28`, v2)과 채점기 `gamst/eval/multi_person`.
 9. **최신 모델과의 비교.** GAMST vs Gemini Live vs Claude Code, 같은 클립·정답·채점기.
 10. **결정 기록과 교훈.** 사장님 결정은 번호가 붙은 결정 기록에, 배운 것은 교훈 목록에 쌓입니다.
+11. **화면 속 글자 — 박힌 자막(hardsub).** 영상에 박혀 나오는 자막을 시간이 찍힌 줄(line)로 뽑습니다. 자막 띠(band)를
+    스스로 찾고, 띠가 바뀔 때만 OCR(PP-OCRv5, 한국어)을 돌리며, SRT·WebVTT·AutoRAG용 JSONL로 내보냅니다. 로컬, API 비용 0.
 
 ## 1. The philosophy: reflexes for AI
 
@@ -150,3 +152,18 @@ one place.
 - Wrap-ups: [2026-11-26](wrapup-2026-11-26-person-words-and-movements.md),
   [2026-11-28](wrapup-2026-11-28-person-action.md), [2026-11-30](wrapup-2026-11-30-realtime-and-comparison.md),
   [2026-12-01](wrapup-2026-12-01-identity-realtime-final.md)
+
+## 11. Text in the picture: burned-in subtitles
+
+The `hardsub` recipe turns the subtitles printed into a video into timestamped lines, so an LLM or a RAG corpus gets the
+text with when it was on screen, not frames. Subtitle bands are found from samples of the whole file (text that is new,
+confident and stays put; chat columns, logos, clocks and scene text are left out, each with its reason), OCR runs only when
+a band changed, and readings are merged into lines with a start, an end, the most confident text and its evidence frame.
+Lines are `subtitle.line` events of `vision.hardsub` (MCP `count_events`, `get_timeline`) and SRT, WebVTT and JSONL files
+(one AutoRAG corpus row per line). `compose_recipe` builds it from `what.subtitles`. Measured against a Claude-made reference
+(not owner-approved).
+
+- [hardsub.md](hardsub.md), [ocr-context.md](ocr-context.md) (the local OCR it builds on),
+  [ground-truth/hardsub-2026-12-01/reference.json](ground-truth/hardsub-2026-12-01/reference.json)
+- Code: [`gamst/providers/hardsub.py`](../gamst/providers/hardsub.py), [`gamst/eval/hardsub.py`](../gamst/eval/hardsub.py),
+  [`gamst/recipes/hardsub.json`](../gamst/recipes/hardsub.json)

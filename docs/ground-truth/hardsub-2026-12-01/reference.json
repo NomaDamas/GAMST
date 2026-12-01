@@ -1,0 +1,277 @@
+{
+ "status": "Claude-made reference, not owner-approved",
+ "made": "2026-12-01 by Claude (Opus 5.5) for the hardsub recipe measurement; text and times only, no frames are kept (broadcast footage)",
+ "method": "Each clip was looked at as timestamped contact sheets every 0.25 s (frames decoded with OpenCV); every burned-in caption was read by eye and written with the first sheet time it is visible and the first time it is gone. Caption changes of the 맨까송 lyrics and the title card were then placed on the frame with the largest grey change in the caption area inside that 0.25 s (docs/hardsub.md, appendix). Fades and zoom animations keep the 0.25 s sheet time, about +-0.15 s.",
+ "scope": "A caption is text edited onto the video: lyrics, the title card, effect captions. Not captions: the broadcast's own overlays (chat columns, scoreboards and clocks, formation boards, channel logos and watermarks) and text in the scene (jerseys, posters, signs).",
+ "kinds": {
+  "lyric": "sung lyric line (two per caption, shown and cleared together)",
+  "title": "the song's title card",
+  "effect": "a short effect caption; text_uncertain marks a count of repeated letters that could not be read for sure"
+ },
+ "clips": [
+  {
+   "file": "감스트 맨까송 - 맨가대(가습기X김바쏘).mp4",
+   "window_s": [
+    0,
+    67.255
+   ],
+   "lines": [
+    {
+     "start": 11.044,
+     "end": 16.216,
+     "text": "맨까송",
+     "kind": "title"
+    },
+    {
+     "start": 11.044,
+     "end": 16.216,
+     "text": "가습기,김바쏘(w.감스트)",
+     "kind": "title"
+    },
+    {
+     "start": 11.044,
+     "end": 16.216,
+     "text": "원작 : 감스트",
+     "kind": "title"
+    },
+    {
+     "start": 11.044,
+     "end": 16.216,
+     "text": "작사 : 가습기",
+     "kind": "title"
+    },
+    {
+     "start": 11.044,
+     "end": 16.216,
+     "text": "원곡 : 독도는 우리땅",
+     "kind": "title"
+    },
+    {
+     "start": 16.216,
+     "end": 20.12,
+     "text": "맨까ㅅㄲ들",
+     "kind": "lyric"
+    },
+    {
+     "start": 16.216,
+     "end": 20.12,
+     "text": "부들부들 하구나",
+     "kind": "lyric"
+    },
+    {
+     "start": 20.12,
+     "end": 23.69,
+     "text": "억까를 해봐도",
+     "kind": "lyric"
+    },
+    {
+     "start": 20.12,
+     "end": 23.69,
+     "text": "우린 골 넣지",
+     "kind": "lyric"
+    },
+    {
+     "start": 23.69,
+     "end": 27.261,
+     "text": "니네가 아무리",
+     "kind": "lyric"
+    },
+    {
+     "start": 23.69,
+     "end": 27.261,
+     "text": "X구다 어쩐다 놀려도",
+     "kind": "lyric"
+    },
+    {
+     "start": 27.261,
+     "end": 30.731,
+     "text": "아~ 즐겁구나",
+     "kind": "lyric"
+    },
+    {
+     "start": 27.261,
+     "end": 30.731,
+     "text": "오늘이",
+     "kind": "lyric"
+    },
+    {
+     "start": 30.731,
+     "end": 34.301,
+     "text": "맨까ㅅㄲ들",
+     "kind": "lyric"
+    },
+    {
+     "start": 30.731,
+     "end": 34.301,
+     "text": "부들부들 하구나",
+     "kind": "lyric"
+    },
+    {
+     "start": 34.301,
+     "end": 37.971,
+     "text": "살짝 쿵 설렜니",
+     "kind": "lyric"
+    },
+    {
+     "start": 34.301,
+     "end": 37.971,
+     "text": "아니 안되지",
+     "kind": "lyric"
+    },
+    {
+     "start": 37.971,
+     "end": 41.508,
+     "text": "이겨도 ㅈㄹ 져도 ㅈㄹ",
+     "kind": "lyric"
+    },
+    {
+     "start": 37.971,
+     "end": 41.508,
+     "text": "뭐만하면 리그컵",
+     "kind": "lyric"
+    },
+    {
+     "start": 41.508,
+     "end": 45.245,
+     "text": "아~ 리그컵도",
+     "kind": "lyric"
+    },
+    {
+     "start": 41.508,
+     "end": 45.245,
+     "text": "축군데",
+     "kind": "lyric"
+    },
+    {
+     "start": 45.245,
+     "end": 48.815,
+     "text": "맨까ㅅㄲ들",
+     "kind": "lyric"
+    },
+    {
+     "start": 45.245,
+     "end": 48.815,
+     "text": "부들부들 하구나",
+     "kind": "lyric"
+    },
+    {
+     "start": 48.815,
+     "end": 52.386,
+     "text": "돌아온 미친폼",
+     "kind": "lyric"
+    },
+    {
+     "start": 48.815,
+     "end": 52.386,
+     "text": "누가 막을래",
+     "kind": "lyric"
+    },
+    {
+     "start": 52.386,
+     "end": 55.956,
+     "text": "더보기 리그 탈출직전",
+     "kind": "lyric"
+    },
+    {
+     "start": 52.386,
+     "end": 55.956,
+     "text": "돌아와요 맨유팬",
+     "kind": "lyric"
+    },
+    {
+     "start": 55.956,
+     "end": 59.226,
+     "text": "아~ 기대된다",
+     "kind": "lyric"
+    },
+    {
+     "start": 55.956,
+     "end": 59.226,
+     "text": "챔스가",
+     "kind": "lyric"
+    },
+    {
+     "start": 30.43,
+     "end": 30.65,
+     "text": "짜스!!",
+     "kind": "effect"
+    },
+    {
+     "start": 44.711,
+     "end": 44.85,
+     "text": "컴온!!",
+     "kind": "effect"
+    },
+    {
+     "start": 59.4,
+     "end": 60.727,
+     "text": "Siuuuuuuu",
+     "kind": "effect",
+     "text_uncertain": "number of repeated u"
+    },
+    {
+     "start": 61.9,
+     "end": 63.4,
+     "text": "Siuuuuuuuuuuuu",
+     "kind": "effect",
+     "text_uncertain": "number of repeated u"
+    }
+   ]
+  },
+  {
+   "file": "감스트-관제탑 모음집.mp4",
+   "window_s": [
+    504.0,
+    522.43
+   ],
+   "note": "only the last 18 s of the 522 s clip were read; the rest is not referenced",
+   "lines": [
+    {
+     "start": 510.6,
+     "end": 514.1,
+     "text": "감스트가 알려준다",
+     "kind": "caption"
+    },
+    {
+     "start": 510.6,
+     "end": 514.1,
+     "text": "인싸 되는 법",
+     "kind": "caption"
+    },
+    {
+     "start": 518.0,
+     "end": 521.6,
+     "text": "향수를 뿌릴 때도",
+     "kind": "caption"
+    },
+    {
+     "start": 518.0,
+     "end": 521.6,
+     "text": "인싸처럼 뿌려봐",
+     "kind": "caption"
+    },
+    {
+     "start": 521.85,
+     "end": 522.43,
+     "text": "찰칵",
+     "kind": "caption"
+    },
+    {
+     "start": 521.85,
+     "end": 522.43,
+     "text": "찰칵",
+     "kind": "caption"
+    }
+   ]
+  },
+  {
+   "file": "감스트 피파 억까.mp4",
+   "window_s": [
+    0,
+    60.986
+   ],
+   "note": "negative clip: no edited captions (game UI, chat column, channel logos only), checked every 1 s and on the 4 s overview",
+   "lines": []
+  }
+ ]
+}

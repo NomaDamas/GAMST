@@ -575,6 +575,11 @@ def _role_config(selection, weight_paths, source_dir):
                       runtime_root=str(Path(checkpoint["path"]).parent))
     elif model.startswith(("yolo26.", "siglip.")):       # one pinned file (docs/sports.md)
         config.update(path=first["path"], sha256=first["sha256"])
+    elif model.startswith("ppocr."):
+        detector = next(item for item in weight_paths if "_det_" in item["name"])
+        recogniser = next(item for item in weight_paths if "_rec_" in item["name"])
+        config.update(det_path=detector["path"], det_sha256=detector["sha256"], rec_path=recogniser["path"],
+                      rec_sha256=recogniser["sha256"])
     elif model.startswith("mediapipe.") or model in ("silero.vad", "yamnet", "depth_anything_v2.small"):
         config.update(path=first["path"], sha256=first["sha256"])
     elif (selection.get("config") or {}).get("backend") in ("sherpa-zipformer", "voxtral-mlx"):

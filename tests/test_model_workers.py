@@ -150,6 +150,7 @@ LOADERS = {
     'sortformer.diarization': 'sortformer', 'pyannoteai.live.diarization': None, 'pyannoteai.offline.diarization': None,
     'offline.diarization': None,   # slot_sources.py checks DiariZen's and community-1's pins in their own environments
     'streaming.asr.words': None, 'faster_whisper.align': None,
+    'hardsub.ppocr': 'hardsub',
     'pg.physical.local': None, 'opencv': None, 'sounddevice': None, 'pillow': None,   # no version check in a provider file
 }
 VERSION = re.compile(r'\d+(\.\d+)+')

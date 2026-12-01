@@ -1648,6 +1648,10 @@ async def _run_pipeline(recipe, args, human, out):
             report['speaker'] = 'enrolled' if speaker_bound(recipe['modules']) else 'not_bound'
             if getattr(args, 'voice_quality', None):    # how self-consistent the voice reference is
                 report['voice_quality'] = args.voice_quality      # (gamst/voice_quality.py)
+        if 'vision.hardsub' in recipe.get('records', ()):     # what the subtitle step found and ran (docs/hardsub.md)
+            report['hardsub'] = _hardsub_summary(human, report.get('start_ms', 0), now)
+        if getattr(args, 'out', None):
+            report['outputs'] = _write_lines(recipe, rows, human, args, report)
         report['pipeline'] = pipeline.status()
         report['resources'] = report['pipeline'].get('resources', report.get('resources'))
         report['errors'] = {name: item['last_error'] for name, item in report['pipeline']['modules'].items()
@@ -1670,6 +1674,34 @@ async def _run_pipeline(recipe, args, human, out):
     if failed and not any(item['frames'] for item in report['pipeline']['inputs'].values()):
         raise SystemExit('; '.join(f"{item['input']}: {item['error']}" for item in failed))
     return report
+
+
+def _hardsub_summary(human, start_ms, end_ms):
+    """The bands, gate counts and discovery of the run's hardsub step: its last record that holds a summary."""
+    from ..counting import MAX_SCAN
+    found = human.store.query('local-user', start_ms, end_ms + 60000, 'observation.signal', limit=MAX_SCAN,
+                              registered_only=True, capability_id='vision.hardsub')
+    for record in reversed(found):
+        value = (record.get('observation') or {}).get('value') or {}
+        if value.get('summary'):
+            return value['summary']
+    return None
+
+
+def _write_lines(recipe, rows, human, args, report):
+    """``--out``: the ``subtitle.line`` events of the run as SRT, WebVTT and JSONL (gamst/providers/hardsub.py), times
+    from the start of the video (``pipeline.input_start``: position_ms + t - start_ms)."""
+    from ..providers.hardsub import CAPABILITY_ID, EVENT, write_outputs
+    if CAPABILITY_ID not in recipe.get('records', ()):
+        raise SystemExit(f"--out writes subtitle lines; {recipe['name']} has no {CAPABILITY_ID} records")
+    lines = [event for row in rows if row['observation']['capability']['id'] == CAPABILITY_ID
+             for event in row['observation']['value'].get('events', ()) if event.get('event') == EVENT]
+    starts = [item for item in human.input_starts() if item.get('position_ms') is not None]
+    origin = starts[-1]['start_ms'] - starts[-1]['position_ms'] if starts else report.get('start_ms', 0)
+    source = getattr(args, 'video', None) or (starts[-1].get('name') if starts else None) or recipe['name']
+    if isinstance(source, (list, tuple)):
+        source = source[0]
+    return dict(write_outputs(lines, args.out, source, origin_ms=origin), lines=len(lines))
 
 
 def event_states(rows, known, *, paced=False, events=None):
@@ -2100,6 +2132,8 @@ def _parser():
     start.add_argument('--stop-on-failure', action='store_true',
                        help='end the run when an input or a needed module fails (default: the others go on, the run is incomplete)')
     start.add_argument('--report', help='write frames, counts and pipeline status as JSON')
+    start.add_argument('--out', metavar='PATH', help='hardsub: write the subtitle lines as PATH.srt, PATH.vtt and PATH.jsonl '
+                       '(one AutoRAG corpus row per line); times from the start of the video')
     search = actions.add_parser('find', help='list where a movement occurs in recordings (the same counter, offline)')
     search.add_argument('recipe')
     _source_options(search, clips=True)

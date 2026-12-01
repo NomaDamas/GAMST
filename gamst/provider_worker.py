@@ -97,6 +97,9 @@ def _construct(profile, config):
     elif profile == 'ppocr.mobile':
         from .providers.ocr import PPOCRContext
         provider = PPOCRContext.from_local(**config)
+    elif profile == 'hardsub.ppocr':
+        from .providers.hardsub import HardsubContext
+        provider = HardsubContext.from_local(**config)
     elif profile in ('video_depth_anything.small', 'video_depth_anything.large'):
         from .providers.video_depth import load_worker
         provider = load_worker({**config, 'variant': profile.rsplit('.', 1)[1]})

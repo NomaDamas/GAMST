@@ -124,6 +124,14 @@ def capability(profile, config):
                 type(config['path']) is not str):
             raise ValueError('retrieval requires local path/hash and optional capacity/retention_ms/top_k')
         return DINOv3Retrieval.capability(config['sha256'],**{k:v for k,v in config.items() if k not in ('path','sha256')})
+    if profile == 'hardsub.ppocr':
+        from .providers.hardsub import CONFIG_KEYS, capability as hardsub_capability
+        required = {'det_path', 'det_sha256', 'rec_path', 'rec_sha256'}
+        if (not required <= set(config) or set(config) - set(CONFIG_KEYS) or type(config['det_path']) is not str or
+                type(config['rec_path']) is not str):
+            raise ValueError('hardsub requires local detector/recogniser paths and hashes; optional language, threads, '
+                             'region, video, start_ms, end_ms, settings')
+        return hardsub_capability(**config)
     if profile == 'ppocr.mobile':
         from .providers.ocr import PPOCRContext
         required={'det_path','det_sha256','rec_path','rec_sha256'}
@@ -273,4 +281,4 @@ def capability(profile, config):
     if profile == 'yamnet.events':
         from .providers.environment_audio import YAMNetEvents
         return YAMNetEvents.capability()
-    raise ValueError('unsupported worker profile; use rfdetr.nano, audio.prosody, opencv.flow, yamnet.events silero.activity, qwen3.asr qwen3.asr.endpoint mediapipe.body, mediapipe.hand, mediapipe.face or their .video profiles, l2cs.gaze, depth_anything_v2.small, ppocr.mobile')
+    raise ValueError('unsupported worker profile; use rfdetr.nano, audio.prosody, opencv.flow, yamnet.events silero.activity, qwen3.asr qwen3.asr.endpoint mediapipe.body, mediapipe.hand, mediapipe.face or their .video profiles, l2cs.gaze, depth_anything_v2.small, ppocr.mobile, hardsub.ppocr')
