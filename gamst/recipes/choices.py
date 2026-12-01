@@ -14,12 +14,16 @@ The choices (:data:`OPTIONS`):
 - ``identity``: where who each person is is decided. ``lanes``: each pose lane detects, tracks and binds (an L2
   interval takes over by box overlap); ``upstream``: one person-track lane per input decides once and every pose lane
   (L1 and each L2 interval) crops its boxes and keeps its track ids. Automatic by timing, by what measured better on
-  the owner's truth v2 (:data:`LAYOUT_BY_TIMING`). Override: ``--identity``, ``--set person_binding.identity=...``.
+  the owner's truth v2: the rule refinement ``identity_layout_by_timing`` (:data:`LAYOUT_BY_TIMING`), so it is turned
+  off or changed like every other (``--set refine.identity_layout_by_timing=off`` -> ``lanes``,
+  ``refine.identity_layout_by_timing.post=upstream``). Override: ``--identity``, ``--set person_binding.identity=...``
+  (both win over the rule).
 - ``identity_device``: where the identity models (SCRFD, LVFace, PersonViT) run: CoreML on Apple silicon, CUDA with an
   NVIDIA GPU, else the CPU (same weights; :func:`gamst.recipes.perception_parts.identity_device`). Override:
   ``--set person_binding.device=...`` / ``compute_units``, or the setup profile's role config.
 - ``refinements``: measured criteria added to the recipe's rules and modules when they apply (rule skills,
-  :mod:`gamst.rules.refinements`: e.g. the body-scale length unit of movement rules, decision 74's photo rule).
+  :mod:`gamst.rules.refinements`: the identity layout by timing, the body-scale length unit of movement rules, the
+  RTMW hand-joint raw-score gate, the upstream crop scale, decision 74's photo rule).
   Override: ``--set refine.<id>=off|on``, ``--set refine.<id>.<param>=VALUE``.
 - ``resources``: how much of this machine GAMST may take (:mod:`gamst.resources`): ``cpu_share``, ``nice``,
   ``l2_nice``. Override: ``--cpu-share`` / ``--nice`` / ``--l2-nice``, or the recipe's ``"resources"`` (compose's
@@ -29,19 +33,12 @@ Precedence of every choice: a flag, then ``set`` / the recipe file, then the aut
 """
 from __future__ import annotations
 
-LAYOUTS = ('upstream', 'lanes')
+# who each person is is placed by timing: a rule refinement since 2026-12-01 (gamst/rules/refinements/
+# identity_layout_by_timing.py, the measured table and the reasons); this module reports it as the ``identity`` choice
+from ..rules.refinements.identity_layout_by_timing import LAYOUT_BY_TIMING, LAYOUTS, movable as _movable  # noqa: E402
+from ..rules.refinements.identity_layout_by_timing import binding as _binding  # noqa: E402
 
-# timing -> (layout, why): measured on the owner's truth v2 (감스트 F1 of what the Store kept; 0.5 s), the same models
-# and settings; docs/measurements/upstream-identity-2026-11-30.md §10 and docs/wrapup-2026-12-01-identity-realtime-final.md
-LAYOUT_BY_TIMING = {
-    'post': ('lanes', 'post measured better with each lane binding (one uninterrupted lane, nothing to hand over): '
-                      '감스트 F1 관제탑 0.860 vs 0.818, 맨까송 0.600 vs 0.485 (upstream)'),
-    'realtime': ('upstream', 'realtime measured better with one upstream person-track lane, and equal to its own post: '
-                             '맨까송 0.485 / 0.485 vs 0.261 / 0.273 (lanes, #384) and 0.385 / 0.552 (lanes + CoreML, #388); '
-                             '관제탑 0.828 / 0.818 vs 0.747 (#384, a lower bound) and 0.667 (#388, 1 run); no identity lost '
-                             'across L1/L2 boundaries (every lane keeps the same track ids). Ends paired by (track, start), '
-                             'docs/measurements/counting-gaps-analysis-2026-12-01.md'),
-}
+TIMING_RULE = 'identity_layout_by_timing'
 
 OPTIONS = {
     'identity': dict(set='person_binding.identity', flag='--identity', values=('auto',) + LAYOUTS, default='auto',
@@ -62,36 +59,46 @@ KOREAN_LAYOUT = dict(upstream='위쪽 한 레인', lanes='레인마다')
 RESOURCE_KEYS = dict(cpu_share=(float, .01, 1.), nice=(int, 0, 20), l2_nice=(int, 0, 20))
 
 
-def _binding(recipe):
-    return next((item for item in recipe.get('modules', ()) if item.get('use') == 'person-binding'), None)
-
-
-def _movable(recipe):
-    """Whether the recipe has who-each-person-is to place: an RTMW pose whose joints a person binding reads."""
-    binding = _binding(recipe)
-    pose = next((item for item in recipe.get('modules', ()) if item.get('use') == 'rtmw-pose'), None)
-    return binding is not None and pose is not None and bool(
-        set(binding.get('consumes', ())) & ({pose['name']} | set(pose.get('emits', ()))))
+def _place(recipe, timing, *, flag=None, refine_settings=(), movement=None):
+    """``(recipe, layout choice or None, added, skipped)``: the rule refinements added (:func:`refine`) and where who each
+    person is is decided, as ``{choice: 'identity', chose, by, why}`` (None: the recipe has nothing to place, no RTMW
+    pose read by a person binding). Precedence: the ``--identity`` flag, then ``person_binding.identity`` (the recipe or
+    ``--set``), then the rule refinement ``identity_layout_by_timing`` (by timing; off: ``lanes``). The flag is written
+    on the binding first, so every refinement after it (the upstream crop) sees the layout the run will have."""
+    movable = _movable(recipe)
+    given = (_binding(recipe) or {}).get('identity') if movable else None
+    by = why = None
+    if movable and flag not in (None, 'auto'):
+        by, why = 'flag', f'--identity {flag}'
+        first = _binding(recipe)
+        recipe = dict(recipe, modules=[dict(item, identity=flag) if item is first else item
+                                       for item in recipe['modules']])
+    elif movable and given not in (None, 'auto'):
+        by, why = 'set', f'person_binding.identity={given} (the recipe or --set)'
+    elif movable and timing not in LAYOUT_BY_TIMING:
+        raise SystemExit(f'timing is realtime or post, not {timing!r}')
+    recipe, added, skipped = refine(recipe, timing, refine_settings=refine_settings, movement=movement)
+    if not movable:
+        return recipe, None, added, skipped
+    layout = (_binding(recipe) or {}).get('identity')
+    if by is None:
+        rule = next((item for item in added if item['id'] == TIMING_RULE), None)
+        if rule is None:
+            by, why = f'off: refine.{TIMING_RULE}=off', 'the timing rule is off: each pose lane binds (the path before ' \
+                                                          'the upstream lane)'
+        elif rule['by'] == 'default':
+            by, why = f'auto: timing={timing}', LAYOUT_BY_TIMING[timing][1]
+        else:
+            by, why = 'set', f'refine.{TIMING_RULE}.{timing}={layout}'
+    if layout not in LAYOUTS:
+        raise SystemExit(f"identity is {' or '.join(('auto',) + LAYOUTS)}, not {layout!r}")
+    return recipe, dict(choice='identity', chose=layout, by=by, why=why), added, skipped
 
 
 def identity_layout(recipe, timing, flag=None):
     """``{choice: 'identity', chose, by, why}`` of a recipe at ``timing`` (``post`` | ``realtime``), or None when the
-    recipe has nothing to place (no RTMW pose read by a person binding)."""
-    if not _movable(recipe):
-        return None
-    given = (_binding(recipe) or {}).get('identity')
-    if flag not in (None, 'auto'):
-        layout, by, why = flag, 'flag', f'--identity {flag}'
-    elif given not in (None, 'auto'):
-        layout, by, why = given, 'set', f'person_binding.identity={given} (the recipe or --set)'
-    else:
-        if timing not in LAYOUT_BY_TIMING:
-            raise SystemExit(f'timing is realtime or post, not {timing!r}')
-        layout, why = LAYOUT_BY_TIMING[timing]
-        by = f'auto: timing={timing}'
-    if layout not in LAYOUTS:
-        raise SystemExit(f"identity is {' or '.join(('auto',) + LAYOUTS)}, not {layout!r}")
-    return dict(choice='identity', chose=layout, by=by, why=why)
+    recipe has nothing to place (no RTMW pose read by a person binding): :func:`_place` with the default refinements."""
+    return _place(recipe, timing, flag=flag)[1]
 
 
 def _onnx_device(hardware=None):
@@ -194,14 +201,15 @@ def refinement_choice(added):
 
 
 def resolve(recipe, timing, *, identity=None, refine_settings=(), movement=None):
-    """The recipe as it runs at ``timing``: rule refinements added (:func:`refine`), who-each-person-is placed
-    (:func:`gamst.recipes.with_identity`) and every choice listed in ``recipe["resolved"]``. ``identity``: the
-    ``--identity`` flag (None or ``auto``: the recipe's setting, else by timing); ``refine_settings``: the
-    ``refine.*`` settings; ``movement``: the movement file (path or dict) the run counts, when known."""
+    """The recipe as it runs at ``timing``: rule refinements added (:func:`refine`; among them where who each person is
+    is decided, by timing), who-each-person-is placed (:func:`gamst.recipes.with_identity`) and every choice listed in
+    ``recipe["resolved"]``. ``identity``: the ``--identity`` flag (None or ``auto``: the recipe's setting, else by
+    timing); ``refine_settings``: the ``refine.*`` settings; ``movement``: the movement file (path or dict) the run
+    counts, when known."""
     from . import with_identity
-    layout_choice = identity_layout(recipe, timing, identity)
     device = identity_device(recipe)
-    recipe, added, skipped = refine(recipe, timing, refine_settings=refine_settings, movement=movement)
+    recipe, layout_choice, added, skipped = _place(recipe, timing, flag=identity, refine_settings=refine_settings,
+                                                   movement=movement)
     chosen = [choice for choice in (layout_choice, device) if choice is not None] + [refinement_choice(added)]
     layout = layout_choice['chose'] if layout_choice else None
     binding = _binding(recipe)
@@ -217,8 +225,8 @@ def resolve(recipe, timing, *, identity=None, refine_settings=(), movement=None)
 def preview(recipe, timing, *, resources_given=None, refine_settings=(), movement=None):
     """What :func:`resolve` (and the run's budget) will choose for ``recipe`` at ``timing``, without running it: the
     choices ``compose_recipe`` and ``validate_request`` return and the HUD's setup step shows, and the refinements."""
-    layout_choice, device = identity_layout(recipe, timing), identity_device(recipe)
-    _, added, skipped = refine(recipe, timing, refine_settings=refine_settings, movement=movement)
+    device = identity_device(recipe)
+    _, layout_choice, added, skipped = _place(recipe, timing, refine_settings=refine_settings, movement=movement)
     found = [choice for choice in (layout_choice, device) if choice is not None] + [refinement_choice(added)]
     if resources_given is not None:
         recipe = dict(recipe, resources=resources_given)

@@ -44,6 +44,8 @@ MIN_VISIBILITY = .3     # rtmlib's keypoint threshold (``format_result``, ``draw
 # clip (80 hand crops judged by eye, docs/measurements/testbed-2026-11-26.md "Hand joints"): 3.0 keeps 9 of 9 fists
 # and 26 of 28 open hands and drops 27 of 43 crops with no hand in view. Body joints keep 0.3: rtmlib's gate is on the
 # raw score too, and below 1 clipping changes nothing.
+# Both are the built-in defaults of what the rule refinements hand_score_gate and pose_crop_scale set on a recipe's
+# module items (gamst/rules/refinements/; --set refine.<id>=off|on, refine.<id>.<param>=VALUE).
 HAND_MIN_RAW_SCORE = 3.
 UPSTREAM_BOX_SCALE = 1.25   # an upstream box's crop, every frame: grown as track_box grows the box around keypoints
 RAW_LIMIT = 100.        # the private payload's bound (``private_payload.CONTRACTS``); raw scores measured are below 12

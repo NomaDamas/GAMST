@@ -24,7 +24,8 @@ def fake(ident, order, *, on=True, conflicts=(), applies=True, key=None):
 class Registry(unittest.TestCase):
     def test_every_module_with_a_refinement_is_loaded_in_order(self):
         found = R.registry(reload=True)
-        self.assertEqual(list(found)[:2], ['body_scale_normalizer', 'photo_is_person'])
+        self.assertEqual(list(found), ['identity_layout_by_timing', 'body_scale_normalizer', 'hand_score_gate',
+                                       'pose_crop_scale', 'photo_is_person'])
         for refinement in found.values():
             self.assertTrue(refinement.about and refinement.evidence.get('doc'), refinement.id)
             self.assertIn('in_sample', refinement.evidence)

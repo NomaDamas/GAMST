@@ -13,6 +13,15 @@
   재생(replay) 측정: 맨까송 감스트 F1 0.600 → 0.621(옛 post), 0.485 → 0.500(upstream post); 관제탑 감스트 변화 없음, 모두의 가짜
   사건 감소. **in-sample**(규칙을 맞춘 두 클립에서 잰 것). 실제 실행 확인은 `docs/wrapup-2026-12-01-identity-realtime-final.md` 7절.
 - **바꿔 넣은 기존 기준 `photo_is_person` (결정 74):** 동작은 그대로(`exclusive=false`, `concurrent_face=0.5`). 끄면 한 사람 한 트랙.
+- **2026-12-01 나머지 기준도 모두 옮김 (동작 그대로, 기본 켬):**
+  - `identity_layout_by_timing`: 누구인지 정하는 곳을 타이밍으로(post → lanes, realtime → upstream). `--identity`와
+    `--set person_binding.identity=`가 여전히 이깁니다. 끄면 lanes(레인마다). `choices.resolve`가 여전히 단 하나의 입구입니다.
+  - `hand_score_gate`: RTMW 손 관절은 raw 점수 3.0 이상일 때만 보임(`hand_open`, 손 관절 규칙). 끄면 몸처럼 visibility로.
+  - `pose_crop_scale`: upstream 상자를 1.25배로 키워 자름(upstream일 때만). 끄면 상자 그대로(1.0).
+- **옮기지 않은 것 하나:** `_hand_on`(L2 기록을 실행의 hook에 넘김). 모듈 설정이 아니라 파이프라인이 기록을 넘기는 방식이고,
+  "끔"은 다른 기준이 아니라 #384의 불완전한 보고서 버그를 되살리는 것이라 그대로 둡니다(아래 표).
+- **확인:** 플래그 없이 만든 recipe 세 가지(동작, 사람+동작, 말)가 이전과 같은 모듈 설정으로 풀림(골든 테스트), 실제 실행
+  관제탑 0.871 (37/46/39), 맨까송 0.710 (11/15/16)으로 Main과 사건 단위까지 같음.
 
 ## Why
 
@@ -63,23 +72,43 @@ rules.
 
 ## The list
 
-| id | default | what | evidence |
-|---|---|---|---|
-| `body_scale_normalizer` | on (order 10) | movement-rule lengths (`height`, `offset`, `distance` and their rates) in max(shoulder width, k x box height), k = 0.2; applies when the rule measures lengths (or the movement is not known yet) | replay, in-sample: 맨까송 0.600 -> 0.621, 0.485 -> 0.500, 0.529 -> 0.581, 0.424 -> 0.483; 관제탑 감스트 unchanged, everyone 60/90 -> 60/86 (#390). Real runs: wrap-up 2026-12-01 section 7 |
-| `photo_is_person` | on (order 50) | decision 74: a person may be on two tracks at once with their own evidence; a second track needs its own face >= `concurrent_face` (0.5), never body alone; off: one person on one track (`exclusive`) | 관제탑 post: every second claim allowed 0.727, 0.5 rule 0.818, exclusive 0.828; events on the photo's track 0 (`upstream-identity-2026-11-30.md` section 10) |
+| id | default | converted from | what | evidence |
+|---|---|---|---|---|
+| `identity_layout_by_timing` | on (order 5) | `choices.identity_layout`'s automatic rule (`LAYOUT_BY_TIMING`) | where who each person is is decided: post -> `lanes`, realtime -> `upstream`; params `post`, `realtime`; applies when a person binding reads an RTMW pose and no layout is chosen yet; off: `lanes`. `--identity` and `--set person_binding.identity=` win (the flag is written on the binding before any refinement runs, so later ones see the run's layout). Reported as the `identity` choice (`by: auto: timing=...`, as before) | post 관제탑 0.860 vs 0.818, 맨까송 0.600 vs 0.485 (lanes vs upstream); realtime 맨까송 0.485 / 0.485 vs 0.261 / 0.273, 관제탑 0.828 / 0.818 vs 0.747 (`upstream-identity-2026-11-30.md` section 10), in-sample |
+| `body_scale_normalizer` | on (order 10) | (new) | movement-rule lengths (`height`, `offset`, `distance` and their rates) in max(shoulder width, k x box height), k = 0.2; applies when the rule measures lengths (or the movement is not known yet) | replay, in-sample: 맨까송 0.600 -> 0.621, 0.485 -> 0.500, 0.529 -> 0.581, 0.424 -> 0.483; 관제탑 감스트 unchanged, everyone 60/90 -> 60/86 (#390). Real runs: wrap-up 2026-12-01 section 7 |
+| `hand_score_gate` | on (order 20) | `rtmw_pose.HAND_MIN_RAW_SCORE` = 3.0, the exemplar's gate when nothing was set | an RTMW hand joint is known only at raw score >= `min_raw` (3.0), not by the clipped 0..1 visibility; sets `exemplar.hand_min_raw_score`; applies to exemplar counters that may read RTMW joints when the rule reads hands (`hand_open`, a hand joint, through `rate`) or the movement is not known yet; off: `false`, hands by visibility as the body | 맨까송, 80 hand crops labelled by eye: `hand_open` known at 3.0 for 9/9 fists, 27/28 open hands, 18/43 crops without a clear hand (0.3 visibility: 9, 28, 43) (`testbed-2026-11-26.md`), in-sample; off not measured on a count |
+| `pose_crop_scale` | on (order 30, after the layout) | `pose.crop_scale` default 1.25 (`rtmw_pose.UPSTREAM_BOX_SCALE`) | the RTMW pose grows each upstream box by `scale` about its centre, alike on every frame; sets `pose.crop_scale`; applies only when the pose crops upstream boxes (the layout is `upstream`); off: 1.0, the box as it is | 맨까송 post, upstream, one run each: 1.25 -> 8/17 (0.485), 1.1 -> 9/18 (0.529), 1.0 -> 7/17 (0.424); 관제탑 not run (lesson 154), in-sample |
+| `photo_is_person` | on (order 50) | `person_binding` defaults `exclusive=False`, `concurrent_face=0.5` | decision 74: a person may be on two tracks at once with their own evidence; a second track needs its own face >= `concurrent_face` (0.5), never body alone; off: one person on one track (`exclusive`) | 관제탑 post: every second claim allowed 0.727, 0.5 rule 0.818, exclusive 0.828; events on the photo's track 0 (`upstream-identity-2026-11-30.md` section 10) |
 
-### Candidates (not converted, and why)
+No two of them declare a conflict; the order matters once: `pose_crop_scale` reads the layout `identity_layout_by_timing`
+(or a flag, or `--set`) chose before it, so with the timing rule off a realtime run is `lanes` and nothing is cropped.
 
-| criterion | where | why not now |
+### Converted without changing behaviour: how it was checked
+
+- Each converted refinement writes, on by default, exactly the value the part used when the key was absent (3.0, 1.25,
+  the timing table, `exclusive=false` / `concurrent_face=0.5`); an explicit `--set MODULE.KEY` always wins.
+- Golden test (`tests/test_rule_refinements_converted.py`, fixture `tests/fixtures/resolved_recipes_main_7f7ab3d.json`
+  written by the same function on Main 7f7ab3d): three composed recipes (a movement; a person and a movement; words),
+  post and realtime, no flags, through `gamst recipe run`'s own path. The modules, their order, the inputs, the
+  identity layout and its `{chose, by, why}`, and the pose fallback's lanes recipe are the same; every module's
+  effective settings (its keys, with the parts' built-in defaults filled in) are equal. The only keys now written out
+  are `exemplar.hand_min_raw_score: 3.0` and, on the upstream path only, `pose.crop_scale: 1.25`.
+- Real runs (guard, post, the default recipe, truth v2, `gamst.eval.multi_person`): 관제탑 0.871 (37/46/39), 맨까송 0.710
+  (11/15/16), Main's numbers (`docs/wrapup-2026-12-01-identity-realtime-final.md`).
+
+### Not converted, and why
+
+| criterion | where | why it stays |
 |---|---|---|
-| RTMW hand joints known only at raw score >= 3.0 | `rtmw_pose.HAND_MIN_RAW_SCORE`, `pose_exemplar.raw_score_gates` (now takes a `minimum`, and the exemplar a `hand_min_raw_score`) | part of how RTMW hands are read for every rule; "off" (hands by visibility) was not measured, so a refinement could only restate the constant |
-| the upstream crop scale 1.25 | `pose.crop_scale` (RTMW, upstream boxes) | already a pose setting; 1.1 measured once on 맨까송 only (lesson 154) |
-| identity layout by timing | `gamst/recipes/choices.py` | already a resolved recipe choice with the same override style (`--identity`, `--set person_binding.identity`); a second mechanism would duplicate it |
-| L2 records reach the run's hook (`_hand_on`) | `gamst/pipeline.py` | pipeline mechanics (complete reports), not a criterion of a rule |
+| L2 records reach the run's hook (`_hand_on`, from #386) | `gamst/pipeline.py` (`Pipeline._hand_on`; the L1 path is `_run_item`) | It is not a module setting: the Pipeline, not a module, decides where a committed record goes, and a module does not know whether it runs in L1 or in an L2 fork. L1 records go to the same hook unconditionally; `_hand_on` only makes L2 do the same. Expressing it as a setting would need a new pipeline switch (a behaviour path that does not exist today), and its "off" is not another criterion but #384's bug back: the report held 1,343 of 2,015 binding events and 관제탑 realtime read 0.747 instead of the Store's numbers. It changes nothing in the Store or the counts, only whether the application's hook (report, view) sees what the Store has. |
 
 ### Known limits
 
 - Calibration from example clips (`movement_rule.calibrate`) measures in shoulder widths; a calibrated rule run with
   `body_scale_normalizer` reads its numbers in the new unit. On the owner's clips this was measured (above); a rule
   calibrated on other clips should be checked.
-- `body_scale_normalizer`'s evidence is in-sample (the clips its rule was tuned on).
+- `body_scale_normalizer`'s evidence is in-sample (the clips its rule was tuned on); so is every converted refinement's.
+- Paths that do not run a recipe through `choices.resolve` read hands with the built-in gate 3.0 and are not reached by
+  `refine.hand_score_gate`: the joints a demonstration records for calibration (`gamst/recipes/movement.py`,
+  `_JointsTap`) and the replay of recorded poses (`gamst/eval/pose_dump.py`). With the refinement on (the default) this
+  is the same value; turned off, a run reads hands by visibility while a calibration demonstration still gates them.
