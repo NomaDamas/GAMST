@@ -125,13 +125,13 @@ def capability(profile, config):
             raise ValueError('retrieval requires local path/hash and optional capacity/retention_ms/top_k')
         return DINOv3Retrieval.capability(config['sha256'],**{k:v for k,v in config.items() if k not in ('path','sha256')})
     if profile == 'hardsub.ppocr':
-        from .providers.hardsub import CONFIG_KEYS, capability
+        from .providers.hardsub import CONFIG_KEYS, capability as hardsub_capability
         required = {'det_path', 'det_sha256', 'rec_path', 'rec_sha256'}
         if (not required <= set(config) or set(config) - set(CONFIG_KEYS) or type(config['det_path']) is not str or
                 type(config['rec_path']) is not str):
             raise ValueError('hardsub requires local detector/recogniser paths and hashes; optional language, threads, '
                              'region, video, start_ms, end_ms, settings')
-        return capability(**config)
+        return hardsub_capability(**config)
     if profile == 'ppocr.mobile':
         from .providers.ocr import PPOCRContext
         required={'det_path','det_sha256','rec_path','rec_sha256'}

@@ -886,12 +886,16 @@ class PPOCREngine:
     def from_local(cls, det_path, det_sha256, rec_path, rec_sha256, *, language='korean', threads=2):
         blobs = [_verified(det_path, det_sha256), _verified(rec_path, rec_sha256)]
         try:
+            import importlib.metadata
+            for package, version in (('rapidocr', '3.10.0'), ('onnxruntime', '1.23.2')):   # the registry's pins
+                if importlib.metadata.version(package) != version:
+                    raise RuntimeError(f'hardsub: select {package}=={version} (gamst recipe setup hardsub)')
             import onnxruntime as ort
             from rapidocr.ch_ppocr_det import TextDetector
             from rapidocr.ch_ppocr_rec import TextRecognizer, TextRecInput
             from rapidocr.utils.process_img import get_rotate_crop_image
             from rapidocr.utils.typings import EngineType
-        except ImportError as error:
+        except (ImportError, importlib.metadata.PackageNotFoundError) as error:
             raise RuntimeError('hardsub needs rapidocr==3.10.0 and onnxruntime: gamst recipe setup hardsub') from error
         options = ort.SessionOptions()
         options.intra_op_num_threads, options.inter_op_num_threads = int(threads), 1
