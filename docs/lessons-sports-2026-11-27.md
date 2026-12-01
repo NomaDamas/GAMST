@@ -111,3 +111,10 @@ Keep adding to this file. Each lesson says what happened, the evidence, and what
 33. **One camera is not a measurement of a view-dependent recipe.** body-rotation was right within half a turn on 87 %
     of jumps from one camera and on 2 % from another of the same rink. Now: two or more views are measured and both
     are reported.
+34. **The billing page lags by hours; an estimate from it is not a margin.** A reading taken before the video renders
+    and the copy off the VM looked safe; two hours later the budget was under the owner's floor (data transfer and
+    earlier runs posted late). The VM was stopped at once and not started again. Now: count the margin from the last
+    reading minus everything run since, at list prices, and stop well before the floor.
+35. **Keep what is needed to re-score before the last run, not after.** The event logs of the swing and spin runs and
+    the joints of the spin runs stayed on the VM, and cannot be fetched now without spending. Now: the bench output
+    folders (logs, reports, a joint trace) are copied with the summaries at the end of each run.

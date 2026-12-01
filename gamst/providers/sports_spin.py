@@ -5,8 +5,16 @@ left shoulder x, hips averaged in) changes sign every half turn: facing, side, b
 changes with hysteresis (``min_width`` of the torso height on each side) counts half turns; two make a turn. The
 direction of a turn cannot be told from 2D joints alone, so it is not reported.
 
-Time in the air: the ankles leave the ground line (the lowest recent ankle position) by more than ``lift`` torso
-heights; a jump has a start, an end, its airtime and the turns counted during it.
+Time in the air: the ankles leave the ground line (the lowest ankle position of the last ``ground_ms``) by more than
+``lift`` torso heights; the ground line is kept as it was at take-off until the ankles come back within half of
+that (landing); a jump has a start, an end, its airtime and the turns counted during it.
+
+Physics bounds (FS-Jump3D, docs/measurements M5: a ground line over 1.5 s let a skater gliding away from the camera
+look airborne for 1.3-2.8 s, and the turns on the ice in that span were counted): a person leaving the ground with
+take-off speed v is in the air 2v / g, under ``max_air_ms`` (1 s, a 1.2 m rise) for any jump from the floor, so a
+longer "flight" is perspective, not a jump, and is dropped; a side that does not hold for half of a half turn at
+``max_rev_s`` (turns per second, the recipe's sampling bound) is pose jitter (left and right swapped for a frame or
+two), not a turn.
 
 This is **experimental**: it was checked on synthetic joints only, never on a skater (docs/sports.md). It reads the
 joints input of a pose module (the derived input ``pose_joints`` or ``target_joints``) by the pose's own keypoint set (RTMW, YOLO26-pose,
@@ -39,11 +47,12 @@ def _points(pose, mapping, min_visibility):
 
 
 class BodySpin:
-    def __init__(self, *, mapping=None, min_visibility=.3, min_width=.15, lift=.25, ground_ms=1500, min_air_ms=120,
-                 aspect=1., trace=None, capability_id='sports.spin'):
+    def __init__(self, *, mapping=None, min_visibility=.3, min_width=.15, lift=.25, ground_ms=500, min_air_ms=120,
+                 max_air_ms=1000, max_rev_s=6., aspect=1., trace=None, capability_id='sports.spin'):
         self.mapping = None if mapping is None else MAPPINGS[mapping] if isinstance(mapping, str) else dict(mapping)
         self.min_visibility, self.min_width, self.lift = float(min_visibility), float(min_width), float(lift)
-        self.ground_ms, self.min_air_ms = int(ground_ms), int(min_air_ms)
+        self.ground_ms, self.min_air_ms, self.max_air_ms = int(ground_ms), int(min_air_ms), int(max_air_ms)
+        self.min_half_ms = 1000. / (2 * float(max_rev_s)) if max_rev_s else 0.
         self.aspect = float(aspect)     # image width / height when the poses do not say
         # diagnostics for a local benchmark only: the joints this module read, one JSON line per frame, to replay
         # changes of this module without the pose model (scripts/sports_spin_replay.py); never in the Store
@@ -60,8 +69,9 @@ class BodySpin:
         with self._lock:
             self._side = 0              # sign of the last confident shoulder width
             self._half_turns = 0
+            self._pending = None        # (other side, since ms) not yet held long enough to count
             self._ankles = []           # (ms, lowest ankle y) for the ground line
-            self._air = None            # (start_ms, half turns at start)
+            self._air = None            # (start_ms, half turns at start, ground line at take-off)
             self._jumps = 0
 
     def process(self, frame):
@@ -98,25 +108,34 @@ class BodySpin:
                               (points['right_hip'][0] - points['left_hip'][0])) / (2 * torso)
             side = 1 if width > self.min_width else -1 if width < -self.min_width else 0
             if side and self._side and side != self._side:
-                self._half_turns += 1
-                events.append(dict(event='spin.half_turn', index=self._half_turns, timestamp_ms=at))
-            if side:
-                self._side = side
+                # the new side must hold for half of the shortest half turn: a pose that swaps left and right for a
+                # frame or two flips the sign and back, which is not a turn
+                if self._pending is None or self._pending[0] != side:
+                    self._pending = (side, at)
+                if at - self._pending[1] >= self.min_half_ms / 2:
+                    self._half_turns += 1
+                    events.append(dict(event='spin.half_turn', index=self._half_turns, timestamp_ms=at))
+                    self._side, self._pending = side, None
+            elif side:
+                self._side, self._pending = side, None
             ankles = [points[name][1] for name in ('left_ankle', 'right_ankle') if name in points]
             if ankles:
                 lowest = max(ankles)        # image y grows downward: the lower ankle has the larger y
-                self._ankles = [(ms, y) for ms, y in self._ankles if at - ms <= self.ground_ms] + [(at, lowest)]
-                ground = max(y for _, y in self._ankles)
-                up = ground - lowest > self.lift * torso
-                if up and self._air is None:
-                    self._air = (at, self._half_turns)
-                elif not up and self._air is not None:
-                    start, turns_at = self._air
-                    self._air = None
-                    if at - start >= self.min_air_ms:
-                        self._jumps += 1
-                        events.append(dict(event='spin.jump', index=self._jumps, start_ms=start, end_ms=at,
-                                           timestamp_ms=at, airtime_ms=at - start,
-                                           turns=(self._half_turns - turns_at) / 2))
+                if self._air is None:
+                    self._ankles = [(ms, y) for ms, y in self._ankles if at - ms <= self.ground_ms] + [(at, lowest)]
+                    ground = max(y for _, y in self._ankles)
+                    if ground - lowest > self.lift * torso:
+                        self._air = (at, self._half_turns, ground)
+                else:
+                    start, turns_at, ground = self._air
+                    if at - start > self.max_air_ms:        # longer than any jump from the floor: perspective
+                        self._air, self._ankles = None, [(at, lowest)]
+                    elif ground - lowest <= self.lift * torso / 2:      # landed
+                        self._air, self._ankles = None, [(at, lowest)]
+                        if at - start >= self.min_air_ms:
+                            self._jumps += 1
+                            events.append(dict(event='spin.jump', index=self._jumps, start_ms=start, end_ms=at,
+                                               timestamp_ms=at, airtime_ms=at - start,
+                                               turns=(self._half_turns - turns_at) / 2))
             return self.spec.validate(dict(turns=self._half_turns / 2, airborne=self._air is not None,
                                            jumps=self._jumps, events=events))

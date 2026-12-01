@@ -364,6 +364,23 @@ class SpinTest(unittest.TestCase):
         self.assertEqual(jump['airtime_ms'], 400)
         self.assertEqual(out[-1]['turns'], 2.)
 
+    def test_a_slow_rise_longer_than_a_jump_is_not_one(self):
+        """Feet rising in the image for 1.5 s (a skater gliding away from the camera) is perspective, not a jump."""
+        from gamst.providers.sports_spin import BodySpin
+        spin = BodySpin()
+        out = [spin.process(record('pose_joints', self.pose(.1), i * 20)) for i in range(10)]
+        out += [spin.process(record('pose_joints', self.pose(.1, ankle_y=.9 - .2 * min(1, i / 10)), 200 + i * 20))
+                for i in range(75)]
+        self.assertEqual(events(out, 'spin.jump'), [])
+
+    def test_a_one_frame_left_right_swap_is_not_a_turn(self):
+        from gamst.providers.sports_spin import BodySpin
+        spin = BodySpin()
+        widths = [.1] * 5 + [-.1] + [.1] * 5 + [-.1] + [.1] * 5      # 20 ms frames: two flips back within 20 ms
+        out = [spin.process(record('pose_joints', self.pose(w), i * 20)) for i, w in enumerate(widths)]
+        self.assertEqual(out[-1]['turns'], 0.)
+        self.assertEqual(events(out, 'spin.half_turn'), [])
+
 
 class MotionTest(unittest.TestCase):
     def test_a_shot_with_one_contact(self):

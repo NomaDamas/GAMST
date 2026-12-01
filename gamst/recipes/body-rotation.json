@@ -94,6 +94,6 @@
  "records": [
   "sports.spin"
  ],
- "limits": "experimental: checked on synthetic joints only; the direction of a turn is not told from 2D joints; a turn seen from above or a somersault (about a horizontal axis) is not counted",
- "measured": "2026-12-01, FS-Jump3D skater A, 60 single jumps against the motion capture's pelvis turn in the air, GCP T4, post: camera 7 within half a turn 0.87 (sota) / 0.88 (ultralytics), mean error 0.3 turn; camera 1 about twice the turns (0.02 / 0.00, cause not established); every jump found plus 30-87 extra spin.jump events between jumps. docs/measurements/sports-2026-11-28.md (M5)"
+ "limits": "experimental: a flight longer than 1 s (max_air_ms) and a side that does not hold for half of a half turn at max_rev_s are dropped (physics bounds added after M5, not measured again yet); the direction of a turn is not told from 2D joints; a turn seen from above or a somersault (about a horizontal axis) is not counted",
+ "measured": "2026-12-01, FS-Jump3D skater A, 60 single jumps against the motion capture's pelvis turn in the air, GCP T4, post: camera 7 within half a turn 0.87 (sota) / 0.88 (ultralytics), mean error 0.3 turn; camera 1 about twice the turns (0.02 / 0.00); every jump found plus 30-87 extra spin.jump events between jumps; its flights lasted 1.3-2.8 s against 0.4-0.55 s (a ground line over 1.5 s read gliding away from the camera as flight). Measured before the physics bounds. docs/measurements/sports-2026-11-28.md (M5)"
 }

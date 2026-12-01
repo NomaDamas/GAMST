@@ -125,6 +125,26 @@ def logged_events(log, capability):
     return found
 
 
+def score(jumps, found):
+    """Each jump matched one to one to the found ``spin.jump`` (start, end, turns in seconds) whose air time overlaps
+    it most: the rows, and the scores."""
+    used, rows = set(), []
+    for jump in jumps:
+        options = [(min(e['end'], jump['landing_s']) - max(e['start'], jump['takeoff_s']), i)
+                   for i, e in enumerate(found) if i not in used]
+        overlap, i = max(options, default=(0, None))
+        if i is not None and overlap > 0:
+            used.add(i)
+        rows.append(dict(jump, counted=found[i]['turns'] if i is not None and overlap > 0 else None))
+    seen = [row for row in rows if row['counted'] is not None]
+    errors = [abs(row['counted'] - row['turns']) for row in seen]
+    return rows, dict(jumps=len(jumps), jumps_found=len(seen), extra_jumps=len(found) - len(used),
+                      mean_abs_turn_error=round(sum(errors) / len(errors), 3) if errors else None,
+                      within_half_turn=round(sum(e <= .5 for e in errors) / len(jumps), 3) if jumps else None,
+                      rounded_equal=round(sum(round(r['counted']) == round(r['turns']) for r in seen) / len(jumps), 3)
+                      if jumps else None)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--fsjump3d', required=True, help='folder with skater_X/cam_N/*.mp4 and json/Skater_X/')
@@ -169,22 +189,8 @@ def main(argv=None):
     start_ms = report.get('start_ms', 0)
     found = [dict(start=(e['start_ms'] - start_ms) / 1000, end=(e['end_ms'] - start_ms) / 1000, turns=e['turns'])
              for e in logged_events(out / 'run.log', 'sports.spin') if e.get('event') == 'spin.jump']
-    used, rows = set(), []
-    for jump in jumps:
-        options = [(min(e['end'], jump['landing_s']) - max(e['start'], jump['takeoff_s']), i)
-                   for i, e in enumerate(found) if i not in used]
-        overlap, i = max(options, default=(0, None))
-        if i is not None and overlap > 0:
-            used.add(i)
-        rows.append(dict(jump, counted=found[i]['turns'] if i is not None and overlap > 0 else None))
-    seen = [row for row in rows if row['counted'] is not None]
-    errors = [abs(row['counted'] - row['turns']) for row in seen]
-    summary = dict(stack=args.stack, timing=args.timing, skater=args.skater, cam=args.cam, jumps=len(jumps),
-                   jumps_found=len(seen), extra_jumps=len(found) - len(used),
-                   mean_abs_turn_error=round(sum(errors) / len(errors), 3) if errors else None,
-                   within_half_turn=round(sum(e <= .5 for e in errors) / len(jumps), 3) if jumps else None,
-                   rounded_equal=round(sum(round(r['counted']) == round(r['turns']) for r in seen) / len(jumps), 3)
-                   if jumps else None,
+    rows, scores = score(jumps, found)
+    summary = dict(stack=args.stack, timing=args.timing, skater=args.skater, cam=args.cam, **scores,
                    capture_turns=sorted(round(j['turns'], 2) for j in jumps), exit_code=code, wall_s=round(wall, 1),
                    run_s=report.get('run_s'), seconds=round(at, 1))
     (out / 'summary.json').write_text(json.dumps(dict(summary=summary, jumps=rows), indent=1))
