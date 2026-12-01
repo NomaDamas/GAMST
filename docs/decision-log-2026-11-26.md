@@ -93,6 +93,7 @@ given to the owner's questions. Design text: [realtime-attribution-decisions.md]
 | 81 | (Owner, 2026-11-30) VSS is not used as a comparison arm ("비교군으로는 쓰지말자. 비교할 이유는 없어"). | owner message 2026-11-30 | docs/landscape-nvidia-2026-12.md section 4 |
 | 82 | (Owner, 2026-12-02) Direction: "가벼운 모델과 물리·수학으로 맥락을 만들고, LLM은 그 결과를 MCP로 읽는다. VLM은 쓰지 않는다. 정확도 우선(SOTA)." The niche is realtime multimodal physical-quantity context (physical AI), not video analysis; continuous observation without context loss. Conflicts with the 2026-11-27 note that the small-VLM plan (#133) is needed: #133 and #355 stay open for the owner; the semantic module stays off by default. | owner message 2026-12-02 | docs/direction-2026-12-physical-ai.md |
 | 83 | (Owner, 2026-12-02) As a recipe / pipeline framework GAMST cannot beat VSS, whose storage and message buses are already optimized; recipes remain how users describe what to watch, not the reason GAMST exists. | owner message 2026-12-02 | docs/direction-2026-12-physical-ai.md section 4 |
+| 84 | (Owner, 2026-12-02) Defense, including defensive weapons for a US Department of Defense contract, is named as a target market; record only ("기록만 해놓으라고"). No design or issue; weapon functions were not designed in this work. | owner message 2026-12-02 | docs/direction-2026-12-physical-ai.md section 7 item 4 |
 
 ## 2. Technical decisions and their evidence
 

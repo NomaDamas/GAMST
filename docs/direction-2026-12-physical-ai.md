@@ -98,6 +98,15 @@ frames, and generalizes semantically from those (#398, #399).
    Windows, phones). Recommended: claim only measured platforms (today: this
    Mac), next Linux + NVIDIA, others after measurement.
 3. **First user.** Which of the "Fits" rows is sold first.
+4. **Defense (recorded only, owner 2026-12-02).** The owner named defense,
+   including defensive weapons, as a target market for a US Department of
+   Defense contract ("방어 무기로 국방에 대해서도 넣어야 해", "기록만 해놓으라고").
+   Recorded as the owner's statement only; no design or issue exists for it in
+   these documents. Weapon functions (guidance, targeting, interception) were
+   not designed in this work. Non-weapon defense uses that fit this direction:
+   equipment maintenance from vibration / sound / temperature, training
+   feedback (movement counts and timing), search and rescue tracks, facility
+   and worker safety events, logistics counts.
 
 ## 8. Issues opened for this direction
 
