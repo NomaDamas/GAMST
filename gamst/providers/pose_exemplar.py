@@ -116,13 +116,27 @@ def keypoint_reading(pose, mapping=MEDIAPIPE_BODY, min_visibility=MEDIAPIPE_MIN_
 def raw_score_gates(pose, mapping, minimum=None):
     """{joint: least raw score} for the joints of ``mapping`` this pose's model gates on its raw keypoint score, or
     None: RTMW's hand joints (:data:`gamst.providers.rtmw_pose.HAND_MIN_RAW_SCORE`). A landmark without
-    ``raw_score`` (a worker from before it was sent) keeps the ``visibility`` gate."""
-    if not isinstance(pose, dict) or pose.get('keypoint_set') != 'coco_wholebody133':
+    ``raw_score`` (a worker from before it was sent) keeps the ``visibility`` gate. ``minimum``: the least raw score
+    (None: ``HAND_MIN_RAW_SCORE``; False: no raw gate, hands by visibility as the body), as the ``hand_score_gate`` rule
+    refinement sets it (gamst/rules/refinements/hand_score_gate.py)."""
+    if minimum is False or not isinstance(pose, dict) or pose.get('keypoint_set') != 'coco_wholebody133':
         return None
     from .rtmw_pose import HAND_MIN_RAW_SCORE
-    least = HAND_MIN_RAW_SCORE if minimum is None else float(minimum)     # gamst/rules/refinements/hand_raw_gate.py
+    least = HAND_MIN_RAW_SCORE if minimum is None else float(minimum)
     gates = {name: least for name in mapping if name in COCO_WHOLEBODY_HANDS}
     return gates or None
+
+
+def check_hand_gate(value):
+    """The least raw score of an RTMW hand joint as a module setting: None (the default), False (no raw gate) or a
+    finite number >= 0; else a ValueError."""
+    if value is None or value is False:
+        return value
+    if isinstance(value, str):
+        value = float(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f'hand_min_raw_score is a number >= 0, or false (no raw gate), not {value!r}')
+    return float(value)
 
 
 def joint_angle(a, vertex, b):
@@ -288,7 +302,7 @@ class ExemplarEvents:
         ``speaker_bound=False``: the sound is not tied to an enrolled voice; every event says so.
         ``length_unit`` / ``hand_min_raw_score``: set by rule refinements (gamst/rules/refinements/): the unit of a
         rule's lengths (:func:`gamst.providers.movement_rule.check_length_unit`) and the least raw score of a hand
-        joint (None: :data:`gamst.providers.rtmw_pose.HAND_MIN_RAW_SCORE`)."""
+        joint (None: :data:`gamst.providers.rtmw_pose.HAND_MIN_RAW_SCORE`; False: no raw gate)."""
         if mode not in (None, 'hold', 'sequence'):
             raise ValueError("mode must be 'hold' or 'sequence'")
         if not 0 < enter <= exit:
@@ -304,7 +318,7 @@ class ExemplarEvents:
         self._parts, self.combine, self._host, self.rejected = None, None, None, 0
         from .movement_rule import check_length_unit
         self.length_unit = check_length_unit(length_unit)
-        self.hand_min_raw_score = None if hand_min_raw_score is None else float(hand_min_raw_score)
+        self.hand_min_raw_score = check_hand_gate(hand_min_raw_score)
         # every counter made from this one (per track, forks, the parts of rule + examples) keeps the refinements
         self._defaults = dict(enter=enter, exit=exit, **({'length_unit': self.length_unit} if self.length_unit else {}),
                               **({'hand_min_raw_score': self.hand_min_raw_score}

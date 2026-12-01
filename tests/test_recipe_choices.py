@@ -75,8 +75,9 @@ class Identity(unittest.TestCase):
 
     def test_the_refinements_that_apply_are_added_and_listed(self):
         resolved = choices.resolve(self.recipe, 'post')
-        self.assertEqual(chose(resolved['resolved'])['refinements'], ['body_scale_normalizer', 'photo_is_person'])
-        self.assertEqual([item['id'] for item in resolved['refinements']], ['body_scale_normalizer', 'photo_is_person'])
+        applied = ['identity_layout_by_timing', 'body_scale_normalizer', 'hand_score_gate', 'photo_is_person']
+        self.assertEqual(chose(resolved['resolved'])['refinements'], applied)      # no movement yet: ready for any rule
+        self.assertEqual([item['id'] for item in resolved['refinements']], applied)
         exemplar = next(item for item in resolved['modules'] if item['name'] == 'exemplar')
         self.assertEqual(exemplar['length_unit'], dict(kind='body_scale', k=.2))
         binding = next(item for item in resolved['modules'] if item['name'] == 'person_binding')
@@ -149,7 +150,7 @@ class Compose(Files, unittest.TestCase):
         self.assertEqual(chose(checked['resolved'])['identity'], 'lanes')
         self.assertIn('photo_is_person', chose(checked['resolved'])['refinements'])
         self.assertEqual([item['id'] for item in checked['refinements']['added']],     # the rule measures height
-                         ['body_scale_normalizer', 'photo_is_person'])
+                         ['identity_layout_by_timing', 'body_scale_normalizer', 'photo_is_person'])
         self.assertIn('body_scale_normalizer', [item['id'] for item in checked['refinements']['available']])
         self.assertIn('identity_device', chose(checked['resolved']))
         self.assertIn('resources', chose(checked['resolved']))

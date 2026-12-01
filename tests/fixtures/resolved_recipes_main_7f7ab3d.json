@@ -1,0 +1,812 @@
+{
+ "movement/post": {
+  "identity": "lanes",
+  "identity_choice": {
+   "by": "auto: timing=post",
+   "choice": "identity",
+   "chose": "lanes",
+   "why": "post measured better with each lane binding (one uninterrupted lane, nothing to hand over): 감스트 F1 관제탑 0.860 vs 0.818, 맨까송 0.600 vs 0.485 (upstream)"
+  },
+  "inputs": [
+   {
+    "id": "camera",
+    "sources": [
+     "camera",
+     "video",
+     "take"
+    ],
+    "use": "camera"
+   }
+  ],
+  "lanes_modules": null,
+  "modules": [
+   {
+    "backlog": "spill",
+    "batch": 8,
+    "candidate": "rtmw.l_384x288",
+    "catch_up": {
+     "lag_ms": 1000,
+     "max_lookback_ms": 650,
+     "min_free_pct": 25,
+     "replica_mb": 2500,
+     "tail_ms": 650,
+     "workers": 1
+    },
+    "choose": {
+     "fallback": "mediapipe.pose_full",
+     "persons": 1,
+     "seconds": 2
+    },
+    "consumes": [
+     "camera"
+    ],
+    "det_every_ms": 500,
+    "emits": [
+     "pose_joints"
+    ],
+    "joints": "pose_joints",
+    "max_poses": 4,
+    "name": "pose",
+    "tracker": "ocsort",
+    "use": "rtmw-pose"
+   },
+   {
+    "concurrent_face": 0.5,
+    "consumes": [
+     "camera",
+     "pose_joints"
+    ],
+    "exclusive": false,
+    "name": "person_binding",
+    "optional": "on",
+    "reference": "person",
+    "runs_without_reference": true,
+    "use": "person-binding"
+   },
+   {
+    "consumes": [
+     "pose_joints"
+    ],
+    "consumes_with": {
+     "target_person": [
+      "target_joints"
+     ]
+    },
+    "name": "pose_channels",
+    "source": "rtmw",
+    "use": "pose-channels"
+   },
+   {
+    "consumes": [
+     "pose_joints",
+     "person_binding:vision.person_binding"
+    ],
+    "consumes_with": {
+     "target_person": [
+      "pose_channels",
+      "target_person:vision.target_person",
+      "target_joints"
+     ]
+    },
+    "consumes_without": {
+     "person_binding": [
+      "pose_joints"
+     ]
+    },
+    "length_unit": {
+     "k": 0.2,
+     "kind": "body_scale"
+    },
+    "max_reps_s": 2,
+    "mode": "hold",
+    "name": "exemplar",
+    "per_track": true,
+    "source": "rtmw",
+    "use": "exemplar"
+   },
+   {
+    "consumes": [
+     "pose_channels"
+    ],
+    "max_reps_s": 2,
+    "name": "repetition",
+    "use": "repetition"
+   }
+  ]
+ },
+ "movement/realtime": {
+  "identity": "upstream",
+  "identity_choice": {
+   "by": "auto: timing=realtime",
+   "choice": "identity",
+   "chose": "upstream",
+   "why": "realtime measured better with one upstream person-track lane, and equal to its own post: 맨까송 0.485 / 0.485 vs 0.261 / 0.273 (lanes, #384) and 0.385 / 0.552 (lanes + CoreML, #388); 관제탑 0.828 / 0.818 vs 0.747 (#384, a lower bound) and 0.667 (#388, 1 run); no identity lost across L1/L2 boundaries (every lane keeps the same track ids). Ends paired by (track, start), docs/measurements/counting-gaps-analysis-2026-12-01.md"
+  },
+  "inputs": [
+   {
+    "id": "camera",
+    "sources": [
+     "camera",
+     "video",
+     "take"
+    ],
+    "use": "camera"
+   }
+  ],
+  "lanes_modules": [
+   {
+    "backlog": "spill",
+    "batch": 8,
+    "candidate": "rtmw.l_384x288",
+    "catch_up": {
+     "lag_ms": 1000,
+     "max_lookback_ms": "pre_roll",
+     "min_free_pct": 25,
+     "replica_mb": 2500,
+     "tail_ms": "pre_roll",
+     "workers": 1
+    },
+    "choose": {
+     "fallback": "mediapipe.pose_full",
+     "persons": 1,
+     "seconds": 2
+    },
+    "consumes": [
+     "camera"
+    ],
+    "det_every_ms": 500,
+    "emits": [
+     "pose_joints"
+    ],
+    "joints": "pose_joints",
+    "max_poses": 4,
+    "name": "pose",
+    "tracker": "ocsort",
+    "use": "rtmw-pose"
+   },
+   {
+    "concurrent_face": 0.5,
+    "consumes": [
+     "camera",
+     "pose_joints"
+    ],
+    "exclusive": false,
+    "name": "person_binding",
+    "optional": "on",
+    "reference": "person",
+    "runs_without_reference": true,
+    "use": "person-binding"
+   },
+   {
+    "consumes": [
+     "pose_joints"
+    ],
+    "consumes_with": {
+     "target_person": [
+      "target_joints"
+     ]
+    },
+    "name": "pose_channels",
+    "source": "rtmw",
+    "use": "pose-channels"
+   },
+   {
+    "consumes": [
+     "pose_joints",
+     "person_binding:vision.person_binding"
+    ],
+    "consumes_with": {
+     "target_person": [
+      "pose_channels",
+      "target_person:vision.target_person",
+      "target_joints"
+     ]
+    },
+    "consumes_without": {
+     "person_binding": [
+      "pose_joints"
+     ]
+    },
+    "length_unit": {
+     "k": 0.2,
+     "kind": "body_scale"
+    },
+    "max_reps_s": 2,
+    "mode": "hold",
+    "name": "exemplar",
+    "per_track": true,
+    "source": "rtmw",
+    "use": "exemplar"
+   },
+   {
+    "consumes": [
+     "pose_channels"
+    ],
+    "max_reps_s": 2,
+    "name": "repetition",
+    "use": "repetition"
+   }
+  ],
+  "modules": [
+   {
+    "backlog": "spill",
+    "catch_up": {
+     "lag_ms": 5000,
+     "max_lookback_ms": 15000,
+     "min_free_pct": 25,
+     "sustain_ms": 1000,
+     "tail_ms": 0,
+     "workers": 1
+    },
+    "concurrent_face": 0.5,
+    "consumes": [
+     "camera"
+    ],
+    "det_every_ms": 500,
+    "exclusive": false,
+    "max_poses": 4,
+    "name": "person_tracks",
+    "pausable": false,
+    "reference": "person",
+    "runs_without_reference": true,
+    "use": "person-tracks"
+   },
+   {
+    "backlog": "spill",
+    "batch": 8,
+    "candidate": "rtmw.l_384x288",
+    "catch_up": {
+     "lag_ms": 1000,
+     "max_lookback_ms": 450,
+     "min_free_pct": 25,
+     "replica_mb": 2500,
+     "sustain_ms": 1000,
+     "tail_ms": 450,
+     "workers": 1
+    },
+    "choose": {
+     "fallback": "mediapipe.pose_full",
+     "persons": 1,
+     "seconds": 2
+    },
+    "consumes": [
+     "camera"
+    ],
+    "det_every_ms": 500,
+    "emits": [
+     "pose_joints"
+    ],
+    "joints": "pose_joints",
+    "max_poses": 4,
+    "name": "pose",
+    "tracker": "ocsort",
+    "tracks": "person_tracks",
+    "upstream_boxes": true,
+    "use": "rtmw-pose"
+   },
+   {
+    "consumes": [
+     "pose_joints"
+    ],
+    "consumes_with": {
+     "target_person": [
+      "target_joints"
+     ]
+    },
+    "name": "pose_channels",
+    "source": "rtmw",
+    "use": "pose-channels"
+   },
+   {
+    "consumes": [
+     "pose_joints",
+     "person_tracks:vision.person_binding"
+    ],
+    "consumes_with": {
+     "target_person": [
+      "pose_channels",
+      "target_person:vision.target_person",
+      "target_joints"
+     ]
+    },
+    "consumes_without": {
+     "person_tracks": [
+      "pose_joints"
+     ]
+    },
+    "length_unit": {
+     "k": 0.2,
+     "kind": "body_scale"
+    },
+    "max_reps_s": 2,
+    "mode": "hold",
+    "name": "exemplar",
+    "per_track": true,
+    "source": "rtmw",
+    "use": "exemplar"
+   },
+   {
+    "consumes": [
+     "pose_channels"
+    ],
+    "max_reps_s": 2,
+    "name": "repetition",
+    "use": "repetition"
+   }
+  ]
+ },
+ "person_movement/post": {
+  "identity": "lanes",
+  "identity_choice": {
+   "by": "auto: timing=post",
+   "choice": "identity",
+   "chose": "lanes",
+   "why": "post measured better with each lane binding (one uninterrupted lane, nothing to hand over): 감스트 F1 관제탑 0.860 vs 0.818, 맨까송 0.600 vs 0.485 (upstream)"
+  },
+  "inputs": [
+   {
+    "id": "camera",
+    "sources": [
+     "camera",
+     "video",
+     "take"
+    ],
+    "use": "camera"
+   }
+  ],
+  "lanes_modules": null,
+  "modules": [
+   {
+    "backlog": "spill",
+    "batch": 8,
+    "candidate": "rtmw.l_384x288",
+    "catch_up": {
+     "lag_ms": 1000,
+     "max_lookback_ms": 650,
+     "min_free_pct": 25,
+     "replica_mb": 2500,
+     "tail_ms": 650,
+     "workers": 1
+    },
+    "choose": {
+     "fallback": "mediapipe.pose_full",
+     "persons": 1,
+     "seconds": 2
+    },
+    "consumes": [
+     "camera"
+    ],
+    "det_every_ms": 500,
+    "emits": [
+     "pose_joints"
+    ],
+    "joints": "pose_joints",
+    "max_poses": 4,
+    "name": "pose",
+    "tracker": "ocsort",
+    "use": "rtmw-pose"
+   },
+   {
+    "concurrent_face": 0.5,
+    "consumes": [
+     "camera",
+     "pose_joints"
+    ],
+    "exclusive": false,
+    "name": "person_binding",
+    "optional": "on",
+    "reference": "person",
+    "runs_without_reference": true,
+    "use": "person-binding"
+   },
+   {
+    "consumes": [
+     "pose_joints"
+    ],
+    "consumes_with": {
+     "target_person": [
+      "target_joints"
+     ]
+    },
+    "name": "pose_channels",
+    "source": "rtmw",
+    "use": "pose-channels"
+   },
+   {
+    "consumes": [
+     "pose_joints",
+     "person_binding:vision.person_binding"
+    ],
+    "consumes_with": {
+     "target_person": [
+      "pose_channels",
+      "target_person:vision.target_person",
+      "target_joints"
+     ]
+    },
+    "consumes_without": {
+     "person_binding": [
+      "pose_joints"
+     ]
+    },
+    "length_unit": {
+     "k": 0.2,
+     "kind": "body_scale"
+    },
+    "max_reps_s": 2,
+    "mode": "hold",
+    "name": "exemplar",
+    "per_track": true,
+    "source": "rtmw",
+    "use": "exemplar"
+   },
+   {
+    "consumes": [
+     "pose_channels"
+    ],
+    "max_reps_s": 2,
+    "name": "repetition",
+    "use": "repetition"
+   }
+  ]
+ },
+ "person_movement/realtime": {
+  "identity": "upstream",
+  "identity_choice": {
+   "by": "auto: timing=realtime",
+   "choice": "identity",
+   "chose": "upstream",
+   "why": "realtime measured better with one upstream person-track lane, and equal to its own post: 맨까송 0.485 / 0.485 vs 0.261 / 0.273 (lanes, #384) and 0.385 / 0.552 (lanes + CoreML, #388); 관제탑 0.828 / 0.818 vs 0.747 (#384, a lower bound) and 0.667 (#388, 1 run); no identity lost across L1/L2 boundaries (every lane keeps the same track ids). Ends paired by (track, start), docs/measurements/counting-gaps-analysis-2026-12-01.md"
+  },
+  "inputs": [
+   {
+    "id": "camera",
+    "sources": [
+     "camera",
+     "video",
+     "take"
+    ],
+    "use": "camera"
+   }
+  ],
+  "lanes_modules": [
+   {
+    "backlog": "spill",
+    "batch": 8,
+    "candidate": "rtmw.l_384x288",
+    "catch_up": {
+     "lag_ms": 1000,
+     "max_lookback_ms": "pre_roll",
+     "min_free_pct": 25,
+     "replica_mb": 2500,
+     "tail_ms": "pre_roll",
+     "workers": 1
+    },
+    "choose": {
+     "fallback": "mediapipe.pose_full",
+     "persons": 1,
+     "seconds": 2
+    },
+    "consumes": [
+     "camera"
+    ],
+    "det_every_ms": 500,
+    "emits": [
+     "pose_joints"
+    ],
+    "joints": "pose_joints",
+    "max_poses": 4,
+    "name": "pose",
+    "tracker": "ocsort",
+    "use": "rtmw-pose"
+   },
+   {
+    "concurrent_face": 0.5,
+    "consumes": [
+     "camera",
+     "pose_joints"
+    ],
+    "exclusive": false,
+    "name": "person_binding",
+    "optional": "on",
+    "reference": "person",
+    "runs_without_reference": true,
+    "use": "person-binding"
+   },
+   {
+    "consumes": [
+     "pose_joints"
+    ],
+    "consumes_with": {
+     "target_person": [
+      "target_joints"
+     ]
+    },
+    "name": "pose_channels",
+    "source": "rtmw",
+    "use": "pose-channels"
+   },
+   {
+    "consumes": [
+     "pose_joints",
+     "person_binding:vision.person_binding"
+    ],
+    "consumes_with": {
+     "target_person": [
+      "pose_channels",
+      "target_person:vision.target_person",
+      "target_joints"
+     ]
+    },
+    "consumes_without": {
+     "person_binding": [
+      "pose_joints"
+     ]
+    },
+    "length_unit": {
+     "k": 0.2,
+     "kind": "body_scale"
+    },
+    "max_reps_s": 2,
+    "mode": "hold",
+    "name": "exemplar",
+    "per_track": true,
+    "source": "rtmw",
+    "use": "exemplar"
+   },
+   {
+    "consumes": [
+     "pose_channels"
+    ],
+    "max_reps_s": 2,
+    "name": "repetition",
+    "use": "repetition"
+   }
+  ],
+  "modules": [
+   {
+    "backlog": "spill",
+    "catch_up": {
+     "lag_ms": 5000,
+     "max_lookback_ms": 15000,
+     "min_free_pct": 25,
+     "sustain_ms": 1000,
+     "tail_ms": 0,
+     "workers": 1
+    },
+    "concurrent_face": 0.5,
+    "consumes": [
+     "camera"
+    ],
+    "det_every_ms": 500,
+    "exclusive": false,
+    "max_poses": 4,
+    "name": "person_tracks",
+    "pausable": false,
+    "reference": "person",
+    "runs_without_reference": true,
+    "use": "person-tracks"
+   },
+   {
+    "backlog": "spill",
+    "batch": 8,
+    "candidate": "rtmw.l_384x288",
+    "catch_up": {
+     "lag_ms": 1000,
+     "max_lookback_ms": 450,
+     "min_free_pct": 25,
+     "replica_mb": 2500,
+     "sustain_ms": 1000,
+     "tail_ms": 450,
+     "workers": 1
+    },
+    "choose": {
+     "fallback": "mediapipe.pose_full",
+     "persons": 1,
+     "seconds": 2
+    },
+    "consumes": [
+     "camera"
+    ],
+    "det_every_ms": 500,
+    "emits": [
+     "pose_joints"
+    ],
+    "joints": "pose_joints",
+    "max_poses": 4,
+    "name": "pose",
+    "tracker": "ocsort",
+    "tracks": "person_tracks",
+    "upstream_boxes": true,
+    "use": "rtmw-pose"
+   },
+   {
+    "consumes": [
+     "pose_joints"
+    ],
+    "consumes_with": {
+     "target_person": [
+      "target_joints"
+     ]
+    },
+    "name": "pose_channels",
+    "source": "rtmw",
+    "use": "pose-channels"
+   },
+   {
+    "consumes": [
+     "pose_joints",
+     "person_tracks:vision.person_binding"
+    ],
+    "consumes_with": {
+     "target_person": [
+      "pose_channels",
+      "target_person:vision.target_person",
+      "target_joints"
+     ]
+    },
+    "consumes_without": {
+     "person_tracks": [
+      "pose_joints"
+     ]
+    },
+    "length_unit": {
+     "k": 0.2,
+     "kind": "body_scale"
+    },
+    "max_reps_s": 2,
+    "mode": "hold",
+    "name": "exemplar",
+    "per_track": true,
+    "source": "rtmw",
+    "use": "exemplar"
+   },
+   {
+    "consumes": [
+     "pose_channels"
+    ],
+    "max_reps_s": 2,
+    "name": "repetition",
+    "use": "repetition"
+   }
+  ]
+ },
+ "words/post": {
+  "identity": null,
+  "identity_choice": null,
+  "inputs": [
+   {
+    "id": "microphone",
+    "sources": [
+     "microphone",
+     "audio",
+     "video"
+    ],
+    "use": "microphone"
+   }
+  ],
+  "lanes_modules": null,
+  "modules": [
+   {
+    "bias": "terms",
+    "candidate": "elevenlabs.scribe_v3_live.hosted",
+    "consumes": [
+     "microphone"
+    ],
+    "consumes_without": {
+     "target_voice": [
+      "microphone"
+     ]
+    },
+    "language": "ko",
+    "name": "asr",
+    "partials": true,
+    "use": "stream-words"
+   },
+   {
+    "consumes": [
+     "asr:speech.transcript_words"
+    ],
+    "consumes_with": {
+     "tracks": [
+      "tracks",
+      "verify"
+     ],
+     "tse_decision": [
+      "tse_decision"
+     ],
+     "tse_decision+verification": [
+      "tse_decision",
+      "verification"
+     ],
+     "verification": [
+      "speaker_check",
+      "verification"
+     ]
+    },
+    "consumes_without": {
+     "speaker_check": [
+      "asr:speech.transcript_words"
+     ],
+     "speaker_lips": [
+      "speaker_check"
+     ]
+    },
+    "name": "terms",
+    "partials": {},
+    "reference": "terms",
+    "report_others": true,
+    "use": "terms"
+   }
+  ]
+ },
+ "words/realtime": {
+  "identity": null,
+  "identity_choice": null,
+  "inputs": [
+   {
+    "id": "microphone",
+    "sources": [
+     "microphone",
+     "audio",
+     "video"
+    ],
+    "use": "microphone"
+   }
+  ],
+  "lanes_modules": null,
+  "modules": [
+   {
+    "bias": "terms",
+    "candidate": "elevenlabs.scribe_v3_live.hosted",
+    "consumes": [
+     "microphone"
+    ],
+    "consumes_without": {
+     "target_voice": [
+      "microphone"
+     ]
+    },
+    "language": "ko",
+    "name": "asr",
+    "partials": true,
+    "use": "stream-words"
+   },
+   {
+    "consumes": [
+     "asr:speech.transcript_words"
+    ],
+    "consumes_with": {
+     "tracks": [
+      "tracks",
+      "verify"
+     ],
+     "tse_decision": [
+      "tse_decision"
+     ],
+     "tse_decision+verification": [
+      "tse_decision",
+      "verification"
+     ],
+     "verification": [
+      "speaker_check",
+      "verification"
+     ]
+    },
+    "consumes_without": {
+     "speaker_check": [
+      "asr:speech.transcript_words"
+     ],
+     "speaker_lips": [
+      "speaker_check"
+     ]
+    },
+    "name": "terms",
+    "partials": {},
+    "reference": "terms",
+    "report_others": true,
+    "use": "terms"
+   }
+  ]
+ }
+}

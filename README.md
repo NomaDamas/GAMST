@@ -884,6 +884,7 @@ The streaming refactor is covered by **150 Python tests** plus dashboard/categor
 
 | Guide | Contents |
 | --- | --- |
+| [Concepts](docs/concepts.md) | One index of every GAMST concept (Korean summary first), with links to its docs and code |
 | [Output contract](docs/contract.md) | Layers, evidence, scores, timestamps |
 | [Product direction](docs/product-direction.md) | Product boundary, Halo, customers, competitive edge and code roadmap |
 | [Positioning](docs/positioning.md) | Why GAMST exists, realtime/omni comparison and measurable Halo |
