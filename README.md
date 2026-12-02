@@ -330,10 +330,24 @@ gamst demo rotation --camera 0 --targets coin,wheel,fan --expected-max-rev-s 8
 gamst demo rotation --video spin.mp4 --detector motion  # no detector required
 ```
 
-**Sports** (branch `feat/sports-recipes`, not yet measured on real footage): six recipes on generic parts — `racket-rally`,
-`team-field`, `body-reps`, `swing`, `body-rotation`, `billiards` — each with model stacks `ultralytics`, `roboflow` and
-`sota`, for realtime or post (`gamst recipe stacks racket-rally`; [docs/sports.md](docs/sports.md),
-[`skills/gamst-sports`](skills/gamst-sports/SKILL.md)).
+**Sports:** six recipes on generic parts — `racket-rally`, `team-field`, `body-reps`, `swing`, `body-rotation`,
+`billiards` — each with model stacks `ultralytics`, `roboflow` and `sota`, for realtime or post
+(`gamst recipe stacks racket-rally`; [`skills/gamst-sports`](skills/gamst-sports/SKILL.md)). Measured on public
+datasets (post, GCP T4): table tennis ball F1 0.84, player tracking MOTA up to 0.86, swings counted with precision
+0.96 / recall 0.63 after a two-swing demonstration. All five demo cuts, their sources and the limits:
+**[docs/sports.md → Videos](docs/sports.md#videos)**.
+
+`racket-rally` · table tennis, every bounce (OpenTTGames, CC BY-NC-SA 4.0)
+
+https://github.com/user-attachments/assets/bef55242-4394-4d20-a85e-0e8331341d60
+
+`team-field` · players tracked, possession estimated (SportsMOT)
+
+https://github.com/user-attachments/assets/445b0ef2-805c-4a84-9afa-2179a9b46451
+
+`body-reps` · jumping jacks counted after a two-rep demonstration (RepCount-A)
+
+https://github.com/user-attachments/assets/e8f50097-f7a0-49df-aea8-3e7c16c55093
 
 For fans, wheels and turntables, the `rotation` recipe counts in-plane turns by polar registration: it correlates,
 in angle around the axis, what moved between frames, so static grills cancel and repeating blades still count. Pass the

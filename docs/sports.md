@@ -23,6 +23,43 @@ only.
   붙은 기록으로 받는다. 1 fps로는 볼 수 없는 수 ms짜리 순간을 GAMST가 모든 프레임에서 잡는다.
 - **측정:** 합성 데이터 테스트만 했다. 실제 영상 정확도는 측정하지 않았다(GCP 단계).
 
+<a id="videos"></a>
+## Videos
+
+One demo cut per recipe, drawn by `python -m gamst.count_video` from a post run on GCP (T4): the count, the events on a
+time bar and the HUD line of each event are what an agent reads over MCP. Numbers and limits:
+[measurements](measurements/sports-2026-11-28.md); direction: [sports-direction.md](sports-direction.md).
+The clips are non-commercial research footage, shown for demonstration with credit; rights stay with the dataset
+authors and the original owners.
+
+| recipe | what the cut shows | measured (post) | source |
+|---|---|---|---|
+| `racket-rally` | ball track, every bounce and hit, rally length (sota stack) | ball F1 0.84, bounce F1 0.67 | OpenTTGames (Voeikov et al., CC BY-NC-SA 4.0) |
+| `team-field` | tracked players, estimated possession changes (roboflow stack) | MOTA 0.62-0.86, IDF1 0.47-0.74; possession not scored | SportsMOT (Cui et al., annotations CC BY-NC 4.0; broadcast footage) |
+| `body-reps` | jumping jacks counted after a two-rep demonstration (sota) | RepCount-A 15 videos: MAE 0.61; jumping jacks 50 / 50 | RepCount-A (Hu et al., TransRAC; no licence stated) |
+| `swing` | golf swings counted after a two-swing demonstration | precision 0.96 / recall 0.63 (sota) | GolfDB (McNally et al., CC BY-NC 4.0) |
+| `body-rotation` | turns in the air from the shoulder line (experimental) | camera 7: 87 % within half a turn; camera 1: 2 % | FS-Jump3D (Tanaka et al.) |
+
+**racket-rally**
+
+https://github.com/user-attachments/assets/bef55242-4394-4d20-a85e-0e8331341d60
+
+**team-field**
+
+https://github.com/user-attachments/assets/445b0ef2-805c-4a84-9afa-2179a9b46451
+
+**body-reps**
+
+https://github.com/user-attachments/assets/e8f50097-f7a0-49df-aea8-3e7c16c55093
+
+**swing**
+
+https://github.com/user-attachments/assets/15306646-910e-4a7b-aa8e-6714fa11d17d
+
+**body-rotation**
+
+https://github.com/user-attachments/assets/80c0caa3-66e0-4069-9546-faafb0ab1068
+
 ## 1. Where it sits in GAMST
 
 ```
