@@ -34,7 +34,10 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
+import urllib.error
 import urllib.request
+import zipfile
 
 from .. import __version__
 from ..profile import default_profile_path
@@ -47,6 +50,8 @@ from .resources import ResourceCapacity, ResourceRequest
 PROFILE_VERSION = 1
 DEFAULT_PREFIX = Path.home() / ".local" / "share" / "gamst"
 DEFAULT_PROFILE = default_profile_path()
+NEWEST_PYTHON = "3.13"      # the newest interpreter the pinned packages (torch 2.8) have wheels for
+UV = "uv==0.9.11"           # fetches a managed Python when the machine has none that fits (:func:`_base_python`)
 ISOLATION = ("venv", "current")
 CURRENT = "current"
 
@@ -55,10 +60,10 @@ class SetupError(RuntimeError):
     """A plan or host cannot be applied without changing its meaning."""
 
 
-def _run(args):
+def _run(args, **options):
     command = [str(arg) for arg in args]
     try:
-        return subprocess.run(command, check=True, capture_output=True, text=True)
+        return subprocess.run(command, check=True, capture_output=True, text=True, **options)
     except subprocess.CalledProcessError as error:
         detail = (error.stderr or error.stdout or "").strip()[-4000:]
         raise SetupError(f"command failed ({error.returncode}): {command[0]}\n{detail}") from error
@@ -330,7 +335,7 @@ def make_plan(goals=(), overrides=(), hardware=None, *, roles=None, dependencies
             python_version=_version_tuple(host["python"]), arch=host["arch"],
             os_name=host["os"], accelerator=host["accelerator"],
         )
-        if diagnostic.status == "incompatible":
+        if diagnostic.status == "incompatible" and (isolation == CURRENT or runs_in_host(role_id, model)):
             warnings.append(f"{role_id}: {model} requires Python {candidate.python} or newer; host has {host['python']}")
         if device not in candidate.devices:
             warnings.append(f"{role_id}: {model} does not support {host['accelerator']}; supported devices: {', '.join(candidate.devices)}")
@@ -340,6 +345,8 @@ def make_plan(goals=(), overrides=(), hardware=None, *, roles=None, dependencies
             warnings.append("vision.semantic_scene: Qwen3.5-9B requires CUDA with at least 24 GiB VRAM")
         if not candidate.automatic:
             warnings.append(f"{role_id}: {model} needs its documented manual preparation; apply will refuse an incomplete bundle")
+        if "non-commercial" in candidate.license.lower():
+            warnings.append(f"{role_id}: {model} is for non-commercial use only: {candidate.license}")
         if any(weight.sha256 is None or weight.url is None for weight in candidate.weights):
             warnings.append(f"{role_id}: {model} has unpinned weights or no source URL; apply requires pinned downloadable files")
         if role.capture_fps:
@@ -349,6 +356,8 @@ def make_plan(goals=(), overrides=(), hardware=None, *, roles=None, dependencies
         device_models = {"qwen3.asr_1_7b", "nemotron3", "video_depth.large", "factorizephys", "smolvlm.500m"}
         if "device" in selection["config"] or model in device_models:
             selection["config"]["device"] = device
+        if selection.get("provider_profile") == "rtmw.pose":    # ONNX Runtime's names, not torch's
+            selection["config"]["device"] = "coreml" if onnx_device(host)["device"] == "coreml" else "auto"
         selection.update({"model": model, "role": role_id})
         if selection.get("provider_profile") in ONNX_IDENTITY_PROFILES:
             # not written into the config: the run chooses again on its own host (perception_parts.identity_device)
@@ -392,6 +401,9 @@ def _validate_plan(plan):
         raise SetupError("plan must be a version 1 object")
     if not isinstance(plan.get("roles"), dict) or not plan["roles"]:
         raise SetupError("plan has no roles")
+    isolation = plan.get("isolation", "venv")
+    if isolation not in ISOLATION:
+        raise SetupError("plan isolation must be one of " + ", ".join(ISOLATION))
     host = _normalize_hardware(plan.get("hardware"))
     for role_id, selection in plan["roles"].items():
         if role_id not in ROLES or not isinstance(selection, dict):
@@ -413,11 +425,10 @@ def _validate_plan(plan):
         for weight in candidate.weights:
             if not weight.url or not weight.sha256:
                 raise SetupError(f"{role_id}: {model} has no complete pinned download; provision it explicitly")
-        if _version_tuple(host["python"]) < _version_tuple(candidate.python):
+        # A worker environment brings its own interpreter (_base_python); only what runs in this one is bound to it.
+        if (isolation == CURRENT or runs_in_host(role_id, model)) and \
+                _version_tuple(host["python"]) < _version_tuple(candidate.python):
             raise SetupError(f"{role_id}: Python {candidate.python}+ is required")
-    isolation = plan.get("isolation", "venv")
-    if isolation not in ISOLATION:
-        raise SetupError("plan isolation must be one of " + ", ".join(ISOLATION))
     install = plan.get("install")
     if not isinstance(install, list) or any(not isinstance(entry, dict) for entry in install):
         raise SetupError("plan has no install environments")
@@ -453,8 +464,35 @@ def verified_file(path, expected):
     return path
 
 
+def _copy(source, output):
+    """Copy a stream; its sha256 and size."""
+    digest, size = hashlib.sha256(), 0
+    while True:
+        block = source.read(1024 * 1024)
+        if not block:
+            return digest.hexdigest(), size
+        output.write(block)
+        digest.update(block)
+        size += len(block)
+
+
+def _unpack(archive, member, output):
+    """Copy the one file called ``member`` out of a zip, wherever it lies in it; nothing else is read or written."""
+    try:
+        with zipfile.ZipFile(archive) as packed:
+            found = [item for item in packed.infolist() if item.filename.rsplit("/", 1)[-1] == member]
+            if len(found) != 1:
+                raise SetupError(f"expected one {member} in the downloaded zip, found {len(found)}")
+            with packed.open(found[0]) as source, output.open("wb") as target:
+                return _copy(source, target)
+    except zipfile.BadZipFile as error:
+        raise SetupError(f"the download that should hold {member} is not a zip (the host may have answered with a web "
+                         "page, e.g. a Google Drive quota notice); try again later") from error
+
+
 def download_weight(weight, destination):
-    """Atomically download one file, refusing every digest or size mismatch."""
+    """Atomically download one file, refusing every digest or size mismatch. With ``member`` the URL is a zip: that file
+    is unpacked from it, its digest is the pinned one, and the zip is removed."""
     destination = Path(destination)
     expected = weight.get("sha256")
     url = weight.get("url")
@@ -471,23 +509,22 @@ def download_weight(weight, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + ".partial")
     temporary.unlink(missing_ok=True)
+    member = weight.get("member")
+    archive = destination.with_name(destination.name + ".zip.partial")
     try:
         try:
             import certifi
             context = ssl.create_default_context(cafile=certifi.where())
         except ImportError:
             context = ssl.create_default_context()
-        digest = hashlib.sha256()
-        size = 0
-        with urllib.request.urlopen(url, timeout=120, context=context) as response, temporary.open("wb") as output:
-            while True:
-                block = response.read(1024 * 1024)
-                if not block:
-                    break
-                output.write(block)
-                digest.update(block)
-                size += len(block)
-        actual = digest.hexdigest()
+        try:
+            with urllib.request.urlopen(url, timeout=120, context=context) as response, \
+                    (archive if member else temporary).open("wb") as output:
+                actual, size = _copy(response, output)
+        except urllib.error.URLError as error:
+            raise SetupError(f"{name}: could not download {url}: {error}") from error
+        if member:
+            actual, size = _unpack(archive, member, temporary)
         expected_size = weight.get("size_bytes")
         if weight.get("size_source") == "pinned source bytes" and size != expected_size:
             raise SetupError(f"{name}: expected {expected_size} bytes, got {size}")
@@ -498,6 +535,75 @@ def download_weight(weight, destination):
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+    finally:
+        archive.unlink(missing_ok=True)
+
+
+def _venv_python(target):
+    return target / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def _base_python(required, prefix):
+    """An interpreter for a worker environment, ``required`` .. :data:`NEWEST_PYTHON`: this one, one on the PATH, else a
+    managed Python that uv downloads into ``<prefix>/pythons`` (uv itself: the one on the PATH, else installed into
+    ``<prefix>/tools/uv``)."""
+    low, high = _version_tuple(required), _version_tuple(NEWEST_PYTHON)
+    if low <= _version_tuple(platform.python_version()) <= high:
+        return sys.executable
+    for minor in range(low[1], high[1] + 1):
+        found = shutil.which(f"python3.{minor}")
+        if found:
+            return found
+    uv = shutil.which("uv")
+    if not uv:
+        tools = prefix / "tools" / "uv"
+        uv = tools / ("Scripts/uv.exe" if os.name == "nt" else "bin/uv")
+        if not uv.is_file():
+            _run([sys.executable, "-m", "venv", tools])
+            _run([_venv_python(tools), "-m", "pip", "install", "--disable-pip-version-check", "--no-input", UV])
+    environment = dict(os.environ, UV_PYTHON_INSTALL_DIR=str(prefix / "pythons"), UV_PYTHON_PREFERENCE="only-managed",
+                       UV_PYTHON_INSTALL_BIN="0")
+    _run([uv, "python", "install", required], env=environment)
+    return _run([uv, "python", "find", "--no-project", required], env=environment).stdout.strip()
+
+
+def _exported(candidate, weights, directory, prefix):
+    """The ONNX file of a candidate whose authors publish a PyTorch checkpoint (:class:`gamst.crew.registry.Export`).
+
+    The torch environment (about 1 GB) and the checkpoint are needed only here and are removed; the note beside the file
+    records its digest and what it was made from, so a later setup verifies it and converts nothing again."""
+    export = candidate.export
+    output = directory / export.output
+    note = output.with_name(output.name + ".export.json")
+    made_from = {weight["name"]: weight["sha256"] for weight in weights}
+    if output.exists():
+        recorded = json.loads(note.read_text(encoding="utf-8")) if note.is_file() else {}
+        actual = _sha256(output)
+        if recorded.get("made_from") != made_from or recorded.get("sha256") != actual:
+            raise SetupError(f"{output}: not the file setup converted from the pinned checkpoint; move it away and run setup again")
+        return {"name": output.name, "path": str(output), "sha256": actual, "bytes": output.stat().st_size, "cached": True}
+    directory.mkdir(parents=True, exist_ok=True)
+    prefix.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="export-", dir=prefix) as work:
+        work = Path(work)
+        files = {weight["name"]: download_weight(weight, work / weight["name"])["path"] for weight in weights}
+        _run([_base_python(candidate.python, prefix), "-m", "venv", work / "venv"])
+        python = _venv_python(work / "venv")
+        _run([python, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--no-cache-dir", *export.packages])
+        script = Path(__file__).resolve().parents[1] / "providers" / export.script
+        # -I: the script needs torch only; gamst/providers must not shadow installed packages
+        printed = _run([python, "-I", script, files[export.source], files[export.checkpoint], work / output.name]).stdout
+        result = json.loads(printed.strip().splitlines()[-1])
+        difference = result.get("max_abs_diff")
+        if difference is None or not difference <= export.tolerance:
+            raise SetupError(f"{output.name}: the converted model differs from PyTorch by {difference} (allowed {export.tolerance})")
+        actual = _sha256(work / output.name)
+        partial = output.with_name(output.name + ".partial")
+        shutil.move(work / output.name, partial)
+        note.write_text(json.dumps({"sha256": actual, "made_from": made_from, "max_abs_diff": difference,
+                                    "packages": list(export.packages)}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        partial.replace(output)
+    return {"name": output.name, "path": str(output), "sha256": actual, "bytes": output.stat().st_size, "cached": False}
 
 
 def _install_current(entry):
@@ -519,7 +625,7 @@ def _install_environment(entry, prefix):
     if any(not isinstance(package, str) or package.startswith("-") or "\n" in package for package in expected_packages):
         raise SetupError("unsafe package requirement")
     target = prefix / "venvs" / environment
-    python = target / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python = _venv_python(target)
     marker = target / ".gamst-crew-install.json"
     gamst = entry["gamst"]
     # A checkout is installed in place, so a new commit needs no reinstall.
@@ -528,11 +634,7 @@ def _install_environment(entry, prefix):
     if marker.exists() and json.loads(marker.read_text()) == desired and python.is_file():
         return str(python), "cached"
     if not python.is_file():
-        required = entry["python"]
-        base_python = sys.executable if _version_tuple(platform.python_version()) >= _version_tuple(required) else shutil.which("python" + required)
-        if not base_python:
-            raise SetupError(f"Python {required}+ is required to create {environment}")
-        _run([base_python, "-m", "venv", target])
+        _run([_base_python(entry["python"], prefix), "-m", "venv", target])
     _run([python, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", *base, *expected_packages])
     marker.write_text(json.dumps(desired, sort_keys=True), encoding="utf-8")
     return str(python), "installed"
@@ -573,7 +675,11 @@ def _role_config(selection, weight_paths, source_dir):
         config.update(checkpoint_path=checkpoint["path"], checkpoint_sha256=checkpoint["sha256"],
                       encoder_path=encoder["path"], encoder_sha256=encoder["sha256"],
                       runtime_root=str(Path(checkpoint["path"]).parent))
-    elif model.startswith(("yolo26.", "siglip.")):       # one pinned file (docs/sports.md)
+    elif model.startswith("rtmw."):
+        pose = next(item for item in weight_paths if item["name"] == "end2end.onnx")
+        detector = next(item for item in weight_paths if item["name"] == "yolox_m_humanart.onnx")
+        config.update(path=pose["path"], sha256=pose["sha256"], det_path=detector["path"], det_sha256=detector["sha256"])
+    elif model.startswith(("yolo26.", "siglip.", "tracknetv3.", "personvit.", "osnet.")):       # one file
         config.update(path=first["path"], sha256=first["sha256"])
     elif model.startswith("ppocr."):
         detector = next(item for item in weight_paths if "_det_" in item["name"])
@@ -663,9 +769,14 @@ def apply_plan(plan, *, prefix=None, profile_path=None, models_dir=None):
         model = selection["model"]
         downloaded = []
         weights = selection.get("weights", [])
-        directory = weights_directory(model, weights, models_dir, registry_candidate(role_id, model).bundle) \
+        chosen = registry_candidate(role_id, model)
+        directory = weights_directory(model, weights, models_dir, chosen.bundle or chosen.export is not None) \
             if weights else None
-        for weight in weights:
+        if chosen.export is not None:
+            result = _exported(chosen, weights, directory, prefix)
+            downloaded.append(result)
+            artifacts.append(result)
+        for weight in weights if chosen.export is None else ():
             result = download_weight(weight, directory / weight["name"])
             downloaded.append(result)
             artifacts.append(result)
