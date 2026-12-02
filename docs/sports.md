@@ -29,6 +29,7 @@ only.
 One demo cut per recipe, drawn by `python -m gamst.count_video` from a post run on GCP (T4): the count, the events on a
 time bar and the HUD line of each event are what an agent reads over MCP. Numbers and limits:
 [measurements](measurements/sports-2026-11-28.md); direction: [sports-direction.md](sports-direction.md).
+The 63 test runs, failures included, indexed by category: **[sports-test-videos.md](sports-test-videos.md)**.
 The clips are non-commercial research footage, shown for demonstration with credit; rights stay with the dataset
 authors and the original owners.
 

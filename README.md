@@ -335,7 +335,8 @@ gamst demo rotation --video spin.mp4 --detector motion  # no detector required
 (`gamst recipe stacks racket-rally`; [`skills/gamst-sports`](skills/gamst-sports/SKILL.md)). Measured on public
 datasets (post, GCP T4): table tennis ball F1 0.84, player tracking MOTA up to 0.86, swings counted with precision
 0.96 / recall 0.63 after a two-swing demonstration. All five demo cuts, their sources and the limits:
-**[docs/sports.md → Videos](docs/sports.md#videos)**.
+**[docs/sports.md → Videos](docs/sports.md#videos)**. The 63 test runs, failures included, by category:
+**[docs/sports-test-videos.md](docs/sports-test-videos.md)**.
 
 `racket-rally` · table tennis, every bounce (OpenTTGames, CC BY-NC-SA 4.0)
 
