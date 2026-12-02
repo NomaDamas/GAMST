@@ -29,9 +29,9 @@ import argparse
 from collections import deque
 import json
 from pathlib import Path
-import shutil
 import subprocess
 
+from . import media_tools
 from .halo import ACCENT, BG, DIM, GOOD, LINE, MUTED, PANEL, REC, WARN, WHITE, Text
 
 KOREAN = '/System/Library/Fonts/AppleSDGothicNeo.ttc'
@@ -365,9 +365,9 @@ def render(report, video, out, *, title, count, other=None, support=None, count_
         store, _, capability = str(boxes).partition(':')
         boxes = load_boxes(store, capability or 'sports.tracks', report, fps)
     end = duration if end is None else min(end, duration)
-    ffmpeg = shutil.which('ffmpeg')
+    ffmpeg = media_tools.find('ffmpeg')
     if ffmpeg is None:
-        raise SystemExit('count_video needs ffmpeg')
+        raise SystemExit('count_video needs ffmpeg (gamst recipe setup RECIPE downloads it)')
     sound = ['-ss', str(start), '-t', str(end - start), '-i', str(video), '-map', '0:v', '-map', '1:a?', '-c:a', 'aac',
              '-b:a', '160k'] if slow == 1 else []
     sink = subprocess.Popen([ffmpeg, '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s',

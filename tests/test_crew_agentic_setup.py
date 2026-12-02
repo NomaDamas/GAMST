@@ -149,8 +149,10 @@ class MCP(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(recipe["roles"]), {"vision.rotation"})
             with self.assertRaisesRegex(ValueError, "exactly one"):
                 await server.call_tool("apply_setup", {})
-            with patch("gamst.crew.setup.apply_plan", return_value={"profile": "p"}) as apply:
-                self.assertEqual(await server.call_tool("apply_setup", {"plan": plan, "models_dir": "/m"}), {"profile": "p"})
+            with patch("gamst.crew.setup.apply_plan", return_value={"profile": "p"}) as apply, \
+                    patch("gamst.media_tools.install", return_value={"ffmpeg": "/f"}):
+                self.assertEqual(await server.call_tool("apply_setup", {"plan": plan, "models_dir": "/m"}),
+                                 {"profile": "p", "media_tools": {"ffmpeg": "/f"}})
             self.assertEqual(apply.call_args.kwargs["models_dir"], "/m")
             await server.close()
 

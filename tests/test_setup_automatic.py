@@ -134,6 +134,31 @@ class Interpreters(Directory):
         self.assertIn(setup.UV, commands[1][0])
 
 
+class MediaTools(Directory):
+    def test_ffmpeg_is_downloaded_only_when_the_machine_has_none(self):
+        from gamst import media_tools
+        fetched = []
+
+        def fetch(weight, path):
+            self.assertRegex(weight['sha256'], '^[0-9a-f]{64}$')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'#!')
+            fetched.append(weight['url'].rsplit('/', 1)[-1])
+        with patch.dict('os.environ', GAMST_TOOLS=str(self.tmp / 'tools')), patch.object(setup, 'download_weight', fetch), \
+                patch.object(media_tools.platform, 'system', return_value='Linux'), \
+                patch.object(media_tools.platform, 'machine', return_value='aarch64'):
+            with patch.object(media_tools.shutil, 'which', lambda name: '/usr/bin/' + name):
+                self.assertEqual(media_tools.install(), dict(ffmpeg='/usr/bin/ffmpeg', ffprobe='/usr/bin/ffprobe'))
+                self.assertEqual(fetched, [])
+            with patch.object(media_tools.shutil, 'which', return_value=None):
+                self.assertIsNone(media_tools.find('ffprobe'))
+                found = media_tools.install()
+                self.assertEqual(fetched, ['ffmpeg-linux-arm64', 'ffprobe-linux-arm64'])
+                self.assertEqual(found['ffprobe'], media_tools.find('ffprobe'))
+                media_tools.install()
+                self.assertEqual(len(fetched), 2)
+
+
 class Recipes(unittest.TestCase):
     def test_every_recipe_and_stack_is_set_up_without_manual_steps(self):
         for name in sorted(path.stem for path in Path(recipes.__file__).parent.glob('*.json')):

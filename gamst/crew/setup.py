@@ -860,6 +860,8 @@ def main(argv=None):
         else:
             result = apply_plan(json.loads(args.plan.read_text(encoding="utf-8")), prefix=args.prefix, profile_path=args.profile,
                                 models_dir=args.models)
+            from ..media_tools import install as install_media_tools
+            result["media_tools"] = install_media_tools()
             print(json.dumps(result, indent=2))
         return 0
     except (OSError, ValueError, SetupError, subprocess.CalledProcessError, json.JSONDecodeError) as error:

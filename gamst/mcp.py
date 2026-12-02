@@ -269,8 +269,10 @@ def _setup_tool(name: str, args: dict) -> Any:
     plan = args.get("plan")
     if "plan_path" in args:
         plan = json.loads(Path(args["plan_path"]).expanduser().read_text(encoding="utf-8"))
-    return apply_plan(plan, prefix=args.get("prefix"), profile_path=args.get("profile"),
-                      models_dir=args.get("models_dir"))
+    result = apply_plan(plan, prefix=args.get("prefix"), profile_path=args.get("profile"),
+                        models_dir=args.get("models_dir"))
+    from .media_tools import install
+    return dict(result, media_tools=install())
 
 
 class MCPServer:
