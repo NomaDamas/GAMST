@@ -63,6 +63,28 @@ apply also requires their SHA256 to match. A `bundle` candidate (its loader read
 gets its own. It is never moved or written to. Weights from the former default
 `~/.cache/gamst/models/yoloe` can be read with `--models ~/.cache/gamst/models/yoloe`.
 
+### Setup prepares everything
+
+`gamst recipe setup RECIPE [--stack S]` leaves no manual step for any built-in recipe and stack
+(`tests/test_setup_automatic.py` checks every one of them):
+
+| What | How |
+|---|---|
+| A weight inside a zip (RTMW, YOLOX, SCRFD, TrackNetV3) | `_weight(..., member="end2end.onnx")`: only that file is unpacked, its SHA256 is the pinned one, the zip is removed |
+| A PyTorch checkpoint that GAMST runs as ONNX (PersonViT, OSNet) | `export=Export(...)`: converted once in a temporary torch environment, refused when its features differ from PyTorch's by more than 1e-3; the environment and the checkpoint are removed, `<file>.export.json` records what it was made from |
+| A Python for the worker environments (3.10 or 3.11 up to 3.13) | the running one, one on the PATH, else a managed one that uv downloads into `<prefix>/pythons` |
+| ffmpeg and ffprobe (sound of a video file, H.264) | the PATH, else pinned static builds in `~/.local/share/gamst/tools/ffmpeg` (`gamst/media_tools.py`, `GAMST_TOOLS`) |
+
+Still the person's own step: API keys of hosted models, licences that must be accepted (Sapiens2, pyannote: no recipe
+uses them by default), and enrolling demonstrations, people and voices. Everything setup writes is in
+`~/.cache/gamst`, `~/.local/share/gamst` and `~/.config/gamst/profile.json`; deleting the first two frees the disk and
+the same command brings them back.
+
+Measured 2026-12-02 on an M2 Pro with an empty home, only Python 3.10 and neither uv nor ffmpeg on the PATH:
+`person-action-count` 178 s, then `racket-rally --stack sota --timing post` 109 s, `body-reps` 14 s, `swing` and
+`body-rotation` 1-2 s (shared models); 4.6 GB with pip's cache. All five then ran on a real clip; the PersonViT made by
+setup gives exactly the features of the one converted by hand.
+
 Apply writes `~/.config/gamst/profile.json` (`$XDG_CONFIG_HOME` honoured, the same path
 `gamst.profile` reads). `gamst recipe run` reads its roles' entries (weight paths, source checkout,
 worker Python) from that profile and says `run: gamst recipe setup <recipe>` when one is missing.
@@ -127,7 +149,7 @@ Crew's other docs moved to [docs/crew/](crew/): [agentic setup](crew/agentic-set
 
 Add a `Role(...)` to `ROLES` in `gamst/crew/registry.py` with `_candidate(...)` entries
 (packages, devices, RAM/VRAM/disk in MiB with their source, license, verification text, and
-`_weight(name, url, sha256, size, size_source)`); mark `automatic=False` when apply must refuse
+`_weight(name, url, sha256, size, size_source, member)`, `export=` for a checkpoint to convert); mark `automatic=False` when apply must refuse
 it. If apply has to turn downloaded files into a worker config, add a branch to `_role_config` in
 `gamst/crew/setup.py`. A recipe part then names `role=` / `candidate=` in `gamst/recipes/parts.py`.
 Nothing else downloads weights.

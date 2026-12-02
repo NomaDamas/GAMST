@@ -118,3 +118,8 @@ Keep adding to this file. Each lesson says what happened, the evidence, and what
 35. **Keep what is needed to re-score before the last run, not after.** The event logs of the swing and spin runs and
     the joints of the spin runs stayed on the VM, and cannot be fetched now without spending. Now: the bench output
     folders (logs, reports, a joint trace) are copied with the summaries at the end of each run.
+36. **"Set up by one command" is only true on an empty machine.** Five of 13 recipes were blocked by `automatic=False`
+    (zip files, a conversion, a Google Drive link) and nobody noticed, because the development Mac already had the
+    files. Running setup with an empty home, only Python 3.10 and a bare PATH found three more gaps the tests had not:
+    no certificates in python.org's Python, no ffprobe, and torch's device name written for an ONNX model. Now: a test
+    checks every recipe and stack, and setup changes are tried in such an empty home.
