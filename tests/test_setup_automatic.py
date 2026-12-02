@@ -59,6 +59,15 @@ class Zips(Directory):
             self.assertEqual(list(target.parent.iterdir()), [])
 
 
+class Certificates(unittest.TestCase):
+    def test_pips_certificates_are_used_when_certifi_is_not_installed(self):
+        """A fresh venv of python.org's macOS Python: no certifi, and no certificates of its own."""
+        with patch.dict('sys.modules', {'certifi': None}), \
+                patch.object(setup.ssl, 'create_default_context') as context:
+            setup._tls()
+        self.assertIn('pip', context.call_args.kwargs['cafile'])
+
+
 class Exports(Directory):
     def export(self, difference=1e-5, files=None):
         chosen = registry.candidate('vision.body_identity', 'personvit.vitb_msmt17')

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -490,6 +491,16 @@ def _unpack(archive, member, output):
                          "page, e.g. a Google Drive quota notice); try again later") from error
 
 
+def _tls():
+    """Certificates for downloads: certifi, else the copy inside pip (python.org's macOS Python finds none by itself)."""
+    for name in ("certifi", "pip._vendor.certifi"):
+        try:
+            return ssl.create_default_context(cafile=importlib.import_module(name).where())
+        except (ImportError, OSError):
+            continue
+    return ssl.create_default_context()
+
+
 def download_weight(weight, destination):
     """Atomically download one file, refusing every digest or size mismatch. With ``member`` the URL is a zip: that file
     is unpacked from it, its digest is the pinned one, and the zip is removed."""
@@ -512,11 +523,7 @@ def download_weight(weight, destination):
     member = weight.get("member")
     archive = destination.with_name(destination.name + ".zip.partial")
     try:
-        try:
-            import certifi
-            context = ssl.create_default_context(cafile=certifi.where())
-        except ImportError:
-            context = ssl.create_default_context()
+        context = _tls()
         try:
             with urllib.request.urlopen(url, timeout=120, context=context) as response, \
                     (archive if member else temporary).open("wb") as output:
