@@ -58,8 +58,10 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual(steps['models_dir'], str(self.tmp.absolute()))
 
     def test_recipe_setup_is_the_crew_apply(self):
-        with patch('gamst.crew.setup.apply_plan', return_value={'profile': 'p'}) as apply:
+        with patch('gamst.crew.setup.apply_plan', return_value={'profile': 'p'}) as apply, \
+                patch('gamst.media_tools.install', return_value={}) as tools:
             recipes.main(['setup', 'rotation', '--models', str(self.tmp), '--profile', str(self.tmp / 'p.json')])
+        tools.assert_called_once_with()
         plan = apply.call_args.args[0]
         self.assertEqual(set(plan['roles']), {'input.video', 'vision.rotation'})
         self.assertEqual(apply.call_args.kwargs['models_dir'], str(self.tmp.absolute()))

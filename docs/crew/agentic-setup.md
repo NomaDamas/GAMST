@@ -114,7 +114,9 @@ the registry. In particular, a Hugging Face commit alone is not a per-file
 SHA256. Qwen snapshots, SmolVLM, Moonshine, emotion2vec export/head preparation,
 PG canonical assets, and CED's 527-label JSON require their documented explicit
 preparation; the installer does not pretend those bundles are complete. This is
-why `plan` can be useful even when `apply` correctly refuses a candidate.
+why `plan` can be useful even when `apply` correctly refuses a candidate. A file inside a zip and a checkpoint that
+needs an ONNX conversion are not reasons to refuse: apply does both
+([crew.md](../crew.md#setup-prepares-everything)).
 
 ## Recipes
 

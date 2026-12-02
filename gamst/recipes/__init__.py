@@ -682,6 +682,7 @@ def weight_files(steps):
 
 def setup(recipe, *, models=None, dry_run=False, prefix=None, profile=None, isolation='venv'):
     """Install only the recipe's parts with the same apply as ``gamst setup``; writes the profile."""
+    from .. import media_tools
     from ..crew.setup import SetupError, apply_plan
     steps = plan(recipe, models, isolation=isolation)
     print(json.dumps(steps, indent=2))
@@ -689,6 +690,7 @@ def setup(recipe, *, models=None, dry_run=False, prefix=None, profile=None, isol
         return steps
     try:
         result = apply_plan(steps, prefix=prefix, profile_path=profile, models_dir=steps['models_dir'])
+        result['media_tools'] = media_tools.install()       # ffmpeg and ffprobe, when the machine has none
     except SetupError as error:
         raise SystemExit(f'setup: {error}') from error
     print(json.dumps(result, indent=2))

@@ -474,6 +474,19 @@ python -m gamst demo
 python -m gamst dashboard
 ```
 
+**A recipe with its models:** one command prepares everything it needs, the models, their Python environments and
+ffmpeg (a clone alone downloads nothing):
+
+```bash
+gamst recipe list                                # what there is
+gamst recipe setup person-action-count --dry-run # what would be installed, with licences; installs nothing
+gamst recipe setup person-action-count           # installs it; then: gamst recipe run person-action-count ...
+```
+
+Nothing is prepared by hand: files are taken out of zips, PersonViT is converted to ONNX, and a Python that fits the
+models is fetched when the machine has none. The word and `scene` recipes use a hosted recogniser by default and need
+its API key ([crew.md](docs/crew.md#setup-prepares-everything)).
+
 Open **http://127.0.0.1:8766**, give processing consent, and enter a message such as `I am having trouble understanding. Please explain again.`
 
 The core SDK and MCP have **no runtime dependencies**. The dashboard supports text input and browser audio-energy measurements without extras. For camera analysis and native camera/microphone capture:

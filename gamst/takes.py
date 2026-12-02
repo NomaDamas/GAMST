@@ -25,6 +25,7 @@ import subprocess
 import sys
 import time
 
+from . import media_tools
 from .inputs import decode, read_recording
 from .pipeline import Derived
 
@@ -36,7 +37,7 @@ class VideoSink:
 
     def __init__(self, path, fps, size):
         self.path, self.size = str(path), size
-        ffmpeg = shutil.which('ffmpeg')
+        ffmpeg = media_tools.find('ffmpeg')
         if ffmpeg:
             self.process = subprocess.Popen(
                 [ffmpeg, '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'bgr24',

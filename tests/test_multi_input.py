@@ -189,7 +189,7 @@ class OneFile(Recipes):
         report = self.run_recipe('--video', path, '--without', 'click')
         self.assertEqual((report['frames'], list(report['counts'])), (120, ['test.flash']))
         self.assertNotIn('input_frames', report)
-        with mock.patch('gamst.inputs.shutil.which', return_value=None):
+        with mock.patch('gamst.media_tools.find', return_value=None):
             self.refused('ffprobe.*not on PATH', '--video', media(self.tmp / 'a.mp4'))
             self.run_recipe('--video', path, '--without', 'click')
 

@@ -33,7 +33,6 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import queue
-import shutil
 import socket
 import struct
 import subprocess
@@ -42,6 +41,7 @@ import threading
 import time
 import typing
 
+from . import media_tools
 from .capabilities import SensorMetadata
 from .plugins import InputFrame
 
@@ -880,10 +880,10 @@ class Paced:
 
 
 def _media_tool(name):
-    found = shutil.which(name)
+    found = media_tools.find(name)
     if found is None:
-        raise RuntimeError(f'reading the sound of a video file needs {name}, which is not on PATH (install ffmpeg, e.g. '
-                           'brew install ffmpeg), or give the sound as a PCM WAV file')
+        raise RuntimeError(f'reading the sound of a video file needs {name}, which is not on PATH (gamst recipe setup '
+                           'RECIPE downloads it, or install ffmpeg), or give the sound as a PCM WAV file')
     return found
 
 

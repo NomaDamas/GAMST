@@ -140,6 +140,9 @@ class Weight:
     sha256: str | None
     size_bytes: int
     size_source: str = "estimated"
+    # ``url`` is a zip and this is the file name inside it that becomes ``name``; ``sha256`` and ``size_bytes`` are the
+    # unpacked file's (setup reads only this member and verifies it).
+    member: str | None = None
 
     def as_dict(self):
         return {
@@ -149,7 +152,21 @@ class Weight:
             "status": "pinned" if self.sha256 else "unpinned",
             "size_bytes": self.size_bytes,
             "size_source": self.size_source,
+            **({"member": self.member} if self.member else {}),
         }
+
+
+@dataclass(frozen=True)
+class Export:
+    """A model GAMST runs as ONNX but its authors publish as a PyTorch checkpoint: setup downloads the pinned ``weights``
+    (network source, checkpoint), runs ``script SOURCE CHECKPOINT OUT`` of this package in a temporary torch environment,
+    refuses an ONNX file whose features differ from PyTorch's by more than ``tolerance``, and keeps only ``output``."""
+    script: str             # a file of gamst/providers
+    source: str             # the weight that is the network's source file
+    checkpoint: str
+    output: str
+    tolerance: float = 1e-3
+    packages: tuple[str, ...] = ("torch==2.8.0", "onnx==1.19.1", "onnxruntime>=1.18", "numpy>=1.24,<2.3")
 
 
 @dataclass(frozen=True)
@@ -178,6 +195,8 @@ class RoleCandidate:
     bundle: bool = False
     # Why its worker cannot read plain camera frames or microphone chunks, and what adapts them; None: it can.
     adapter: str | None = None
+    # The weights are converted once by setup (:class:`Export`); None: they are used as downloaded.
+    export: Export | None = None
 
     def as_dict(self):
         return {
@@ -222,8 +241,8 @@ class Role:
         return "audio" if self.id.startswith("audio.") else "video"
 
 
-def _weight(name, url, sha=None, size=0, source="estimated"):
-    return Weight(name, url, sha, size, source)
+def _weight(name, url, sha=None, size=0, source="estimated", member=None):
+    return Weight(name, url, sha, size, source, member)
 
 
 def _candidate(model, profile, packages, devices, ram, vram, disk, resource_source,
@@ -445,7 +464,8 @@ DIAR_REV = "52a432672732425e4c19765b9fec9b5810e6f4ba"
 
 
 # Enrolled-person modules. ``automatic=False`` marks what apply must not install by itself: licences
-# the owner has to accept, unpinned files, or multi-file snapshots. A recipe item then names its local
+# the owner has to accept, unpinned files, or multi-file snapshots. A file inside a zip (``member``) and a checkpoint that
+# must be converted (``export``) are no reason: apply does both. A recipe item then names its local
 # files in ``"config"``. Every sha256 here was read from the publisher's own metadata (GitHub release
 # digest, Hugging Face LFS oid, ModelScope file API); "downloaded" says the bytes were also hashed here.
 LVFACE = HF + "/bytedance-research/LVFace/resolve/b12702ab1f5c721748e054a66dc90e1edd1f0724/"
@@ -470,7 +490,8 @@ def _lvface(size, sha, count, verification):
 
 INSIGHTFACE_BUFFALO_L = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
 SCRFD_10G_KPS = _weight("det_10g.onnx", INSIGHTFACE_BUFFALO_L, "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
-                        16923827, "measured on the unpacked file (buffalo_l.zip sha256 80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f)")
+                        16923827, "measured on the unpacked file (buffalo_l.zip sha256 80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f)",
+                        member="det_10g.onnx")
 
 
 def _lvface_scrfd():
@@ -482,7 +503,7 @@ def _lvface_scrfd():
         "pretrained models non-commercial research only (accepted: GAMST is not used commercially, owner 2026-11-27)",
         "SCRFD-10GF-KPS WIDER FACE val 95.40 / 94.01 / 82.80 (InsightFace model zoo). GAMST: the owner's labelled clips, "
         "docs/measurements/identity-recall-2026-11-28.md",
-        (*base.weights, SCRFD_10G_KPS), environment="lvface", automatic=False, config={})
+        (*base.weights, SCRFD_10G_KPS), environment="lvface", config={})
 
 
 def _sapiens2(size, revision, sha, count):
@@ -496,7 +517,8 @@ def _sapiens2(size, revision, sha, count):
         if size == "1b" else "GAMST adapter for the 1B run here; this size not run; weights provisioned by hand",
         (_weight("model.safetensors", f"{HF}/facebook/sapiens2-pose-{size}/resolve/{revision}/model.safetensors", sha, count,
                  "downloaded" if size == "1b" else "publisher metadata"),
-         _weight("yolox_m_humanart.onnx", YOLOX_HUMANART_ZIP, "3dea6513388889f0fff4b77bf7a26013600321b9eb9ceb0e9a400a82572f5f23", 101400344, "measured on the unpacked file")),
+         _weight("yolox_m_humanart.onnx", YOLOX_HUMANART_ZIP, "3dea6513388889f0fff4b77bf7a26013600321b9eb9ceb0e9a400a82572f5f23", 101400344, "measured on the unpacked file",
+                 member="end2end.onnx")),
         environment="sapiens2", python="3.11", automatic=False, config={"device": "mps", "det_device": "coreml"})
 
 
@@ -511,9 +533,11 @@ def _rtmw():
         ("cpu", "mps"), 2048, 0, 330, ESTIMATED, "Apache-2.0 (rtmlib, mmpose); OpenMMLab weights: see the mmpose model zoo",
         "COCO-WholeBody 70.1 AP (mmpose table; RTMW-x 70.2 has no ONNX export); GAMST measured on the owner's shotgun clip: "
         "docs/measurements/testbed-2026-11-26.md",
-        (_weight("end2end.onnx", RTMW_ZIP, "bd033156e5104c4f5d2edfe0453e02661e30a2f3da453ec93c8764d561b83054", 229320930, "measured on the unpacked file"),
-         _weight("yolox_m_humanart.onnx", YOLOX_HUMANART_ZIP, "3dea6513388889f0fff4b77bf7a26013600321b9eb9ceb0e9a400a82572f5f23", 101400344, "measured on the unpacked file")),
-        environment="rtmlib", python="3.11", automatic=False, config={"device": "coreml"})
+        (_weight("end2end.onnx", RTMW_ZIP, "bd033156e5104c4f5d2edfe0453e02661e30a2f3da453ec93c8764d561b83054", 229320930, "measured on the unpacked file",
+                 member="end2end.onnx"),
+         _weight("yolox_m_humanart.onnx", YOLOX_HUMANART_ZIP, "3dea6513388889f0fff4b77bf7a26013600321b9eb9ceb0e9a400a82572f5f23", 101400344, "measured on the unpacked file",
+                 member="end2end.onnx")),
+        environment="rtmlib", python="3.11", config={"device": "auto"})     # setup writes coreml on Apple silicon
 
 
 # PP-OCRv5 ONNX exports of RapidOCR 3.10.0 (its default_models.yaml names these URLs and SHA256; sizes measured on the
@@ -673,12 +697,12 @@ ROLES = {
             "tracknetv3.shuttlecock", "tracknet.ball", ("torch==2.8.0", "numpy>=1.24", "Pillow>=10", "opencv-python>=4.8,<5"),
             ("cpu", "mps", "cuda"), 2048, 1024, 200, ESTIMATED,
             "TrackNetV3 code and checkpoints MIT (README: 'including both the codebase and the pretrained model checkpoints')",
-            "authors: Shuttlecock Trajectory test F1 98.56 (TrackNetV3 README); not measured by GAMST. The checkpoint is on "
-            "Google Drive without a published digest: download TrackNetV3_ckpts.zip (README link) by hand, give the path "
-            "and sha256 of ckpts/TrackNet_best.pt in the module's config (docs/sports.md)",
-            (_weight("TrackNet_best.pt", "https://drive.google.com/file/d/1CfzE87a0f6LhBp0kniSl1-89zaLCZ8cA/view?usp=sharing",
-                     None, 0, "unpinned: inside TrackNetV3_ckpts.zip (TrackNetV3 README)"),),
-            environment="tracknet", python="3.11", automatic=False,     # the network is in gamst/providers/tracknet_ball.py
+            "authors: Shuttlecock Trajectory test F1 98.56 (TrackNetV3 README). GAMST: table tennis ball F1 0.84, "
+            "docs/measurements/sports-2026-11-28.md. The authors publish no digest: the pin is the file those runs used",
+            (_weight("TrackNet_best.pt", "https://drive.usercontent.google.com/download?id=1CfzE87a0f6LhBp0kniSl1-89zaLCZ8cA&export=download&confirm=t",
+                     "df867641a02712b021f04548ff4b1208ddfdb47f629ab2094ceb978667e83b1a", 136190877,
+                     "measured on the unpacked file (TrackNetV3_ckpts.zip, TrackNetV3 README)", member="TrackNet_best.pt"),),
+            environment="tracknet", python="3.11",                      # the network is in gamst/providers/tracknet_ball.py
             config={"device": "auto", "ensemble": "causal"}),
     }, _defaults("tracknetv3.shuttlecock")),
     "vision.image_embedding": Role("vision.image_embedding", "An embedding of an image crop (team split of players)", {
@@ -807,8 +831,8 @@ ROLES = {
                                        automatic=False),
     }, _defaults("lightasd.ava"), ("vision.face",)),
     "vision.body_identity": Role("vision.body_identity", "Whole-body appearance (person re-ID) of the enrolled person within one video (needs a consent record)", {
-        "personvit.vitb_msmt17": _candidate("personvit.vitb_msmt17", "body.embedding", ("onnxruntime>=1.18", "opencv-python>=4.8,<5", "numpy>=1.24"), ("cpu", "mps"), 1536, 0, 700, ESTIMATED, "NON-COMMERCIAL / RESEARCH: code Apache-2.0 (hustvl/PersonViT); weights: Hugging Face card says 'cc' without a variant; pretrained on LUPerson (non-commercial) and fine-tuned on MSMT17 (research terms). Accepted because GAMST is not used commercially (owner 2026-11-27)", "Published: MSMT17 mAP 80.8 / Rank-1 92.0 without re-ranking (official train_log.txt beside the checkpoint; arXiv 2408.05398 Table 2); Market-1501 95.0 / 97.6 (paper). Converted to ONNX by gamst.providers.personvit_export and run on Apple M2 Pro, 2026-11-27 (docs/measurements/person-identity-2026-11-27.md)", (_weight("transformer_120.pth", HF + "/lakeAGI/PersonViTReID/resolve/20bc52b77acb97e034fcb526b0fa109bb491306d/msmt.vitb.lup.256x128.wopt.csk.4-8.ar.375.n8.e0260/transformer_120.pth", "e1562c5787c6568472d66c59feb4787532d02550642b7355ecf50395e15483b4", 349329029, "publisher metadata; downloaded"), _weight("vit_pytorch.py", "https://raw.githubusercontent.com/hustvl/PersonViT/7dc5b37d09eb99fcf580e424e40509e7bc7d59a6/transreid_pytorch/model/backbones/vit_pytorch.py", "21435d31657a687be8ce52fceebd27329c15e57d20c4ebba0623e1586de0d3a4", 0, "pinned source bytes")), environment="lvface", automatic=False, config={"name": "personvit-b", "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5]}),
-        "osnet.ain_x1_0_msmt17": _candidate("osnet.ain_x1_0_msmt17", "body.embedding", ("onnxruntime>=1.18", "opencv-python>=4.8,<5", "numpy>=1.24"), ("cpu", "mps"), 512, 0, 40, ESTIMATED, "MIT (code: KaiyangZhou/deep-person-reid; weights: kaiyangzhou/osnet model card); trained on MSMT17 (research terms; GAMST not used commercially, owner 2026-11-27). Option: less accurate than the default", "Published: MSMT17 (combineall) -> Market-1501 R1 70.1 / mAP 43.3 (torchreid MODEL_ZOO, cross-domain). Converted to ONNX by gamst.providers.osnet_export and run on Apple M2 Pro, 2026-11-27 (docs/measurements/person-identity-2026-11-27.md)", (_weight("osnet_ain_x1_0_msmt17_256x128_amsgrad_ep50_lr0.0015_coslr_b64_fb10_softmax_labsmth_flip_jitter.pth", HF + "/kaiyangzhou/osnet/resolve/a5c5cc037c24235cda3b21085b93ad77c9616224/osnet_ain_x1_0_msmt17_256x128_amsgrad_ep50_lr0.0015_coslr_b64_fb10_softmax_labsmth_flip_jitter.pth", "8a07e8da38946f7cee37f4561617bf8b6d2fe8f3a4027852893ea092e46d919f", 17293009, "publisher metadata; downloaded"), _weight("osnet_ain.py", "https://raw.githubusercontent.com/KaiyangZhou/deep-person-reid/f8cd150fdf77e8d9e1ed143b7f308c2c609ded50/torchreid/models/osnet_ain.py", "a43b495866a4b1645cd134a30c3011592e8c6826ba4781955a135588cf46cd25", 0, "pinned source bytes")), environment="lvface", automatic=False, config={"name": "osnet-ain"}),
+        "personvit.vitb_msmt17": _candidate("personvit.vitb_msmt17", "body.embedding", ("onnxruntime>=1.18", "opencv-python>=4.8,<5", "numpy>=1.24"), ("cpu", "mps"), 1536, 0, 700, ESTIMATED, "NON-COMMERCIAL / RESEARCH: code Apache-2.0 (hustvl/PersonViT); weights: Hugging Face card says 'cc' without a variant; pretrained on LUPerson (non-commercial) and fine-tuned on MSMT17 (research terms). Accepted because GAMST is not used commercially (owner 2026-11-27)", "Published: MSMT17 mAP 80.8 / Rank-1 92.0 without re-ranking (official train_log.txt beside the checkpoint; arXiv 2408.05398 Table 2); Market-1501 95.0 / 97.6 (paper). Converted to ONNX by gamst.providers.personvit_export and run on Apple M2 Pro, 2026-11-27 (docs/measurements/person-identity-2026-11-27.md)", (_weight("transformer_120.pth", HF + "/lakeAGI/PersonViTReID/resolve/20bc52b77acb97e034fcb526b0fa109bb491306d/msmt.vitb.lup.256x128.wopt.csk.4-8.ar.375.n8.e0260/transformer_120.pth", "e1562c5787c6568472d66c59feb4787532d02550642b7355ecf50395e15483b4", 349329029, "publisher metadata; downloaded"), _weight("vit_pytorch.py", "https://raw.githubusercontent.com/hustvl/PersonViT/7dc5b37d09eb99fcf580e424e40509e7bc7d59a6/transreid_pytorch/model/backbones/vit_pytorch.py", "21435d31657a687be8ce52fceebd27329c15e57d20c4ebba0623e1586de0d3a4", 21727, "pinned source bytes")), environment="lvface", export=Export("personvit_export.py", "vit_pytorch.py", "transformer_120.pth", "personvit_vitb_msmt17.onnx"), config={"name": "personvit-b", "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5]}),
+        "osnet.ain_x1_0_msmt17": _candidate("osnet.ain_x1_0_msmt17", "body.embedding", ("onnxruntime>=1.18", "opencv-python>=4.8,<5", "numpy>=1.24"), ("cpu", "mps"), 512, 0, 40, ESTIMATED, "MIT (code: KaiyangZhou/deep-person-reid; weights: kaiyangzhou/osnet model card); trained on MSMT17 (research terms; GAMST not used commercially, owner 2026-11-27). Option: less accurate than the default", "Published: MSMT17 (combineall) -> Market-1501 R1 70.1 / mAP 43.3 (torchreid MODEL_ZOO, cross-domain). Converted to ONNX by gamst.providers.osnet_export and run on Apple M2 Pro, 2026-11-27 (docs/measurements/person-identity-2026-11-27.md)", (_weight("osnet_ain_x1_0_msmt17_256x128_amsgrad_ep50_lr0.0015_coslr_b64_fb10_softmax_labsmth_flip_jitter.pth", HF + "/kaiyangzhou/osnet/resolve/a5c5cc037c24235cda3b21085b93ad77c9616224/osnet_ain_x1_0_msmt17_256x128_amsgrad_ep50_lr0.0015_coslr_b64_fb10_softmax_labsmth_flip_jitter.pth", "8a07e8da38946f7cee37f4561617bf8b6d2fe8f3a4027852893ea092e46d919f", 17293009, "publisher metadata; downloaded"), _weight("osnet_ain.py", "https://raw.githubusercontent.com/KaiyangZhou/deep-person-reid/f8cd150fdf77e8d9e1ed143b7f308c2c609ded50/torchreid/models/osnet_ain.py", "a43b495866a4b1645cd134a30c3011592e8c6826ba4781955a135588cf46cd25", 17731, "pinned source bytes")), environment="lvface", export=Export("osnet_export.py", "osnet_ain.py", "osnet_ain_x1_0_msmt17_256x128_amsgrad_ep50_lr0.0015_coslr_b64_fb10_softmax_labsmth_flip_jitter.pth", "osnet_ain_x1_0_msmt17.onnx"), config={"name": "osnet-ain"}),
     }, _defaults("personvit.vitb_msmt17"), ("vision.pose",)),
     "physio.rppg": Role("physio.rppg", "Camera pulse estimate; not a medical measurement", {
         "factorizephys": _candidate("factorizephys", "factorizephys.local", ("torch==2.8.0", "numpy>=1.24", "opencv-python>=4.8,<5", "scipy>=1.10"), ("cpu", "mps", "cuda"), 4096, 1104, 3500, {"ram": "estimated", "vram": "VERIFY.md measured 1104 MiB", "disk": "estimated"}, "rPPG-Toolbox Responsible-AI-License", "VERIFY.md: checkpoint/graph loaded; pulse output not confirmed", (_weight("UBFC-rPPG_FactorizePhys_FSAM_Res.pth", "https://github.com/ubicomplab/rPPG-Toolbox/raw/b7500b848f84ad7f86e277b4612563b69f4f88f9/final_model_release/UBFC-rPPG_FactorizePhys_FSAM_Res.pth", "03cb8590e0b1f0fe669534d9708520fed0b20e1fe28e1b57a56a2504b4a246f6", 100 * MIB),), environment="factorizephys", source={"url": "https://github.com/ubicomplab/rPPG-Toolbox.git", "revision": "b7500b848f84ad7f86e277b4612563b69f4f88f9"}),
@@ -827,6 +851,33 @@ GOALS = {
     "physical": ("vision.detect", "vision.physical_concepts"),
     "physio": ("vision.face", "physio.rppg"),
     "all": tuple(ROLES),
+}
+
+
+# ffmpeg and ffprobe for a machine that has none on its PATH (gamst/media_tools.py): static builds, run as separate
+# programs, never linked. Digests are GitHub's own for the release files. License: GPL-3.0-or-later.
+FFMPEG_STATIC = "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/"
+MEDIA_TOOLS = {   # (os, arch): {tool: (release file, sha256, bytes)}
+    ("darwin", "arm64"): {
+        "ffmpeg": ("ffmpeg-darwin-arm64", "a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584", 45568216),
+        "ffprobe": ("ffprobe-darwin-arm64", "bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64", 45528808),
+    },
+    ("darwin", "x86_64"): {
+        "ffmpeg": ("ffmpeg-darwin-x64", "ebdddc936f61e14049a2d4b549a412b8a40deeff6540e58a9f2a2da9e6b18894", 78862176),
+        "ffprobe": ("ffprobe-darwin-x64", "fa3add0ce901f7241abe0dfc0155d958fc834aca3f8ce61f87cc712ae669c1e0", 78780408),
+    },
+    ("linux", "arm64"): {
+        "ffmpeg": ("ffmpeg-linux-arm64", "6bb182d0d75d23028db82e9e4f723ca69b853d055698486e6984ddb2c06fb8ce", 51134160),
+        "ffprobe": ("ffprobe-linux-arm64", "d17ae9b4c297d48e2521ba14e417bb0537c6ff77c584cdbcd6bb0d8d0307a2e8", 50994160),
+    },
+    ("linux", "x86_64"): {
+        "ffmpeg": ("ffmpeg-linux-x64", "e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99", 79826272),
+        "ffprobe": ("ffprobe-linux-x64", "4f231a1960d83e403d08f7971e271707bec278a9ae18e21b8b5b03186668450d", 79665792),
+    },
+    ("windows", "x86_64"): {
+        "ffmpeg": ("ffmpeg-win32-x64", "04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00", 82797568),
+        "ffprobe": ("ffprobe-win32-x64", "3a7e2dc003dc2cd1472827e4c7c4f056ae1ae0ae7c5bbc580c99b49827351ba4", 82668032),
+    },
 }
 
 

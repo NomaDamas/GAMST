@@ -13,6 +13,7 @@ import time
 
 import numpy as np
 
+from .. import media_tools
 from .media_bus import AudioRing, FrameRing
 
 
@@ -27,7 +28,7 @@ def probe(path: str, max_side: int = 1280) -> dict:
     capture.release()
     scale = min(1.0, max_side / max(width, height))
     out_w, out_h = int(round(width * scale / 2) * 2), int(round(height * scale / 2) * 2)
-    has_audio = bool(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+    has_audio = bool(subprocess.run([media_tools.find("ffprobe") or "ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
                                      "stream=index", "-of", "csv=p=0", path],
                                     capture_output=True, text=True).stdout.strip())
     return {"fps": fps, "width": out_w, "height": out_h, "frames": frames, "duration_s": frames / fps,
@@ -76,7 +77,7 @@ class MediaSource:
 
     def _audio(self) -> None:
         rate = self.audio_ring.sample_rate
-        proc = subprocess.Popen(["ffmpeg", "-v", "error", "-i", self.path, "-f", "s16le", "-ac", "1", "-ar",
+        proc = subprocess.Popen([media_tools.find("ffmpeg") or "ffmpeg", "-v", "error", "-i", self.path, "-f", "s16le", "-ac", "1", "-ar",
                                  str(rate), "-"], stdout=subprocess.PIPE)
         block = rate // 50  # 20 ms
         written = 0
